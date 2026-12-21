@@ -18,8 +18,8 @@ mkdir -p "$STAGE/usr/bin" \
 
 install -m 0755 target/release/frame-ui "$STAGE/usr/bin/frame-ui"
 install -m 0755 target/release/frame-tools "$STAGE/usr/bin/frame-tools"
-install -m 0644 packaging/frame-rust.desktop "$STAGE/usr/share/applications/frame-rust.desktop"
-install -m 0644 crates/ui/assets/logo.png "$STAGE/usr/share/icons/hicolor/256x256/apps/frame-rust.png"
+install -m 0644 packaging/frame-rust.desktop "$STAGE/usr/share/applications/wallpaper-rust.desktop"
+install -m 0644 crates/ui/assets/logo.png "$STAGE/usr/share/icons/hicolor/256x256/apps/wallpaper-rust.png"
 install -m 0644 extensions/gnome-shell/metadata.json "$STAGE/usr/share/gnome-shell/extensions/frame-rust@aliumutidiz.github.io/metadata.json"
 install -m 0644 extensions/gnome-shell/extension.js "$STAGE/usr/share/gnome-shell/extensions/frame-rust@aliumutidiz.github.io/extension.js"
 
@@ -35,11 +35,14 @@ if command -v dpkg-deb >/dev/null 2>&1; then
     mkdir -p "$DEB_DIR/DEBIAN"
     cp -a "$STAGE/usr" "$DEB_DIR/usr"
     cat > "$DEB_DIR/DEBIAN/control" <<EOF
-Package: frame-rust
+Package: wallpaper-rust
 Version: ${VERSION}
 Section: utils
 Priority: optional
 Architecture: ${DEB_ARCH}
+Conflicts: frame-rust
+Replaces: frame-rust
+Provides: frame-rust
 Depends: libwebkit2gtk-4.1-0, libgtk-3-0, libvulkan1 | libgl1
 Recommends: libmpv2 | libmpv1, libpulse0, playerctl
 Maintainer: frame-rust contributors
@@ -56,8 +59,8 @@ if command -v appimagetool >/dev/null 2>&1; then
     rm -rf "$APPDIR"
     mkdir -p "$APPDIR/usr"
     cp -a "$STAGE/usr/." "$APPDIR/usr/"
-    cp packaging/frame-rust.desktop "$APPDIR/frame-rust.desktop"
-    cp crates/ui/assets/logo.png "$APPDIR/frame-rust.png"
+    cp packaging/frame-rust.desktop "$APPDIR/wallpaper-rust.desktop"
+    cp crates/ui/assets/logo.png "$APPDIR/wallpaper-rust.png"
     ln -sf usr/bin/frame-ui "$APPDIR/AppRun"
     appimagetool "$APPDIR" "$OUT_DIR/wallpaper-rust-${VERSION}-${ARCH}.AppImage"
 fi

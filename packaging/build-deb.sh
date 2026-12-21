@@ -19,8 +19,9 @@ mkdir -p "$PKG_ROOT/DEBIAN" \
 
 install -m 0755 target/release/frame-ui "$PKG_ROOT/usr/bin/frame-ui"
 install -m 0755 target/release/frame-tools "$PKG_ROOT/usr/bin/frame-tools"
-install -m 0644 packaging/frame-rust.desktop "$PKG_ROOT/usr/share/applications/frame-rust.desktop"
+install -m 0644 packaging/frame-rust.desktop "$PKG_ROOT/usr/share/applications/wallpaper-rust.desktop"
 install -m 0644 packaging/frame-rust-autostart.desktop "$PKG_ROOT/etc/xdg/autostart/frame-rust.desktop"
+install -m 0644 packaging/frame-rust.png "$PKG_ROOT/usr/share/icons/hicolor/256x256/apps/wallpaper-rust.png"
 install -m 0644 packaging/frame-rust.png "$PKG_ROOT/usr/share/icons/hicolor/256x256/apps/frame-rust.png"
 
 if [ -d "extensions/gnome-shell" ]; then
@@ -31,18 +32,29 @@ if [ -d "extensions/gnome-shell" ]; then
 fi
 
 cat > "$PKG_ROOT/DEBIAN/control" <<EOF
-Package: frame-rust
+Package: wallpaper-rust
 Version: ${VERSION}
 Section: utils
 Priority: optional
 Architecture: ${ARCH}
+Conflicts: frame-rust
+Replaces: frame-rust
+Provides: frame-rust
 Depends: libmpv2 | libmpv1, libwebkit2gtk-4.1-0, libgtk-3-0, libpipewire-0.3-0
 Recommends: ffmpeg, playerctl
-Maintainer: frame-rust contributors
+Maintainer: Wallpaper Rust contributors
 Description: Hardware-accelerated live wallpaper engine for Linux
  Supports Scene, Video, Web, Live2D, and Application wallpapers across
  Wayland (wlr-layer-shell), GNOME Shell, and X11.
 EOF
+
+cat > "$PKG_ROOT/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q /usr/share/applications || true
+command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t -q /usr/share/icons/hicolor || true
+EOF
+chmod 0755 "$PKG_ROOT/DEBIAN/postinst"
 
 dpkg-deb --build --root-owner-group "$PKG_ROOT" "$DEB_PATH"
 echo "==> Built: $DEB_PATH"

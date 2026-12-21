@@ -31,9 +31,9 @@ jobs:
                    "$STAGE/usr/share/icons/hicolor/256x256/apps" \
                    "$STAGE/usr/share/gnome-shell/extensions/frame-rust@aliumutidiz.github.io"
           cp target/release/frame-ui target/release/frame-tools "$STAGE/usr/bin/"
-          cp packaging/frame-rust.desktop "$STAGE/usr/share/applications/"
+          cp packaging/frame-rust.desktop "$STAGE/usr/share/applications/wallpaper-rust.desktop"
           cp packaging/frame-rust-autostart.desktop "$STAGE/etc/xdg/autostart/frame-rust.desktop"
-          cp packaging/frame-rust.png "$STAGE/usr/share/icons/hicolor/256x256/apps/frame-rust.png"
+          cp packaging/frame-rust.png "$STAGE/usr/share/icons/hicolor/256x256/apps/wallpaper-rust.png"
           cp extensions/gnome-shell/metadata.json extensions/gnome-shell/extension.js \
              "$STAGE/usr/share/gnome-shell/extensions/frame-rust@aliumutidiz.github.io/"
           tar -C dist -czf "dist/wallpaper-rust-${VERSION}-linux-x86_64.tar.gz" "$(basename "$STAGE")"
@@ -43,8 +43,8 @@ jobs:
           APPDIR="dist/wallpaper-rust.AppDir"
           mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/256x256/apps"
           cp target/release/frame-ui target/release/frame-tools "$APPDIR/usr/bin/"
-          cp packaging/frame-rust.desktop "$APPDIR/frame-rust.desktop"
-          cp packaging/frame-rust.png "$APPDIR/frame-rust.png"
+          cp packaging/frame-rust.desktop "$APPDIR/wallpaper-rust.desktop"
+          cp packaging/frame-rust.png "$APPDIR/wallpaper-rust.png"
           ln -sf usr/bin/frame-ui "$APPDIR/AppRun"
           curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool
@@ -54,11 +54,11 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
           curl -fsSL https://github.com/goreleaser/nfpm/releases/download/v2.41.1/nfpm_2.41.1_Linux_x86_64.tar.gz | tar -xz nfpm
           cat > nfpm.yaml <<EOF
-          name: frame-rust
+          name: wallpaper-rust
           arch: amd64
           platform: linux
           version: ${VERSION}
-          maintainer: frame-rust contributors
+          maintainer: Wallpaper Rust contributors
           description: Hardware-accelerated live wallpaper engine for Linux
           license: MIT OR Apache-2.0
           depends:
@@ -71,11 +71,11 @@ jobs:
             - src: target/release/frame-tools
               dst: /usr/bin/frame-tools
             - src: packaging/frame-rust.desktop
-              dst: /usr/share/applications/frame-rust.desktop
+              dst: /usr/share/applications/wallpaper-rust.desktop
             - src: packaging/frame-rust-autostart.desktop
               dst: /etc/xdg/autostart/frame-rust.desktop
             - src: packaging/frame-rust.png
-              dst: /usr/share/icons/hicolor/256x256/apps/frame-rust.png
+              dst: /usr/share/icons/hicolor/256x256/apps/wallpaper-rust.png
             - src: extensions/gnome-shell/metadata.json
               dst: /usr/share/gnome-shell/extensions/frame-rust@aliumutidiz.github.io/metadata.json
             - src: extensions/gnome-shell/extension.js

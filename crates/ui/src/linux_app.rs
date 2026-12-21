@@ -1213,8 +1213,8 @@ impl UiApp {
         let _ = std::fs::remove_file(&sock_path);
 
         gtk::init().map_err(|e| format!("failed to initialize GTK3: {e}"))?;
-        gtk::glib::set_prgname(Some("frame-rust"));
-        gtk::glib::set_application_name("frame-rust");
+        gtk::glib::set_prgname(Some("wallpaper-rust"));
+        gtk::glib::set_application_name("Wallpaper Rust");
 
         if let Some(gtk_settings) = gtk::Settings::default() {
             gtk_settings.set_gtk_application_prefer_dark_theme(true);
@@ -1812,8 +1812,8 @@ pub fn run_manager_ui_process(subtitle: &str) -> Result<(), String> {
         .map_err(|e| format!("failed to attach UI stream: {e}"))?;
 
     gtk::init().map_err(|e| format!("failed to initialize GTK3: {e}"))?;
-    gtk::glib::set_prgname(Some("frame-rust"));
-    gtk::glib::set_application_name("frame-rust");
+    gtk::glib::set_prgname(Some("wallpaper-rust"));
+    gtk::glib::set_application_name("Wallpaper Rust");
     if let Some(gtk_settings) = gtk::Settings::default() {
         gtk_settings.set_gtk_application_prefer_dark_theme(true);
     }
