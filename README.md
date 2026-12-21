@@ -22,7 +22,7 @@
   <img src="docs/assets/screenshot-discover.png" alt="Wallpaper Rust Discover tab with MoeWalls and MotionBGs categories" width="900" />
 </p>
 
-- Plays **Wallpaper Engine scenes**, **videos**, **web pages**, **Live2D models**, and **Windows apps** behind your desktop icons (including Windows 11 24H2).
+- Plays **Wallpaper Engine scenes**, **videos**, **web pages**, **Live2D models**behind your desktop icons (including Linux).
 - Uses a fraction of the RAM and prefers your integrated GPU so games stay unaffected.
 - Automatically pauses when a fullscreen/maximized app is active, on battery, or when the screen is locked.
 - Free, open-source, and self-contained — no extra runtimes or manual DLL setup required.
@@ -75,68 +75,8 @@ Download from **[GitHub Releases](https://github.com/shauryavishwakarma-dev/Engi
 
 ---
 
-## Building from Source & CLI
 
-Requires Windows 10/11, the **Rust** stable toolchain (Edition 2024), and MSVC Build Tools:
+## Disclaimer
 
-```powershell
-# Builds the desktop app (target\release\frame-ui.exe, packaged as frame-rust.exe in releases)
-# and the wallpaper worker/CLI (target\release\frame-tools.exe)
-cargo build --release -p frame-ui -p frame-tools
-
-# Launch the desktop app
-.\target\release\frame-ui.exe
-```
-
-<details>
-<summary>CLI commands (<code>frame-tools</code>) &amp; Workspace Layout</summary>
-
-```powershell
-# List discovered Steam Workshop and local wallpapers
-.\target\release\frame-tools.exe list-library
-
-# Run a Scene, Video, Web, Live2D, or Application wallpaper directly
-.\target\release\frame-tools.exe run-wallpaper 3085606089 --fps 30 --save
-.\target\release\frame-tools.exe run-live2d path\to\Model.model3.json --fps 30
-
-# Render a frame off-screen and diff against a reference PNG
-.\target\release\frame-tools.exe render-scene <scene-dir> --out tests\output\cand.png --size 1920x1080
-.\target\release\frame-tools.exe render-live2d <model3-or-dir> --out tests\output\live2d.png
-.\target\release\frame-tools.exe compare reference.png tests\output\cand.png --diff-out tests\output\diff.png
-
-# Inspect .pkg / .tex files or audit WE shader compilation
-.\target\release\frame-tools.exe pkg-extract scene.pkg out_dir
-.\target\release\frame-tools.exe tex-to-png material.tex out_dir
-.\target\release\frame-tools.exe shader-audit
-
-# Run workspace CI checks (fmt, clippy -D warnings, tests)
-cargo xtask ci
-```
-
-```text
-frame-rust/
-├── crates/
-│   ├── desktop-host/  Win32 Progman/WorkerW embedding (Win 10 & 11 24H2), DPI, pause policy, tray
-│   ├── pkg/           Clean-room .pkg, .tex (LZ4/BC1-3/TEXS), and .mdl parsers
-│   ├── scene/         project.json / scene.json models, Steam library scanner, settings persistence
-│   ├── render/        wgpu DX12 renderer, GLSL->naga->WGSL translator, particles, puppet warp, 3D, Live2D
-│   ├── script/        rquickjs SceneScript sandbox
-│   ├── audio/         WASAPI stereo FFT, WinRT SMTC media monitor, scene audio playback
-│   ├── video/         Dynamic libmpv-2.dll wrapper (D3D11VA)
-│   ├── web/           WebView2 host + WE Web API compatibility shim
-│   ├── ui/            Desktop app (Win32 + on-demand WebView2), Discover/Workshop client, updater
-│   └── tools/         Isolated wallpaper worker & diagnostic CLI
-├── installer/         WiX v5 Windows Installer (.msi)
-├── xtask/             Workspace CI runner
-└── docs/              Format notes (docs/formats/), research, and manual test checklists
-```
-
-</details>
-
----
-
-## License & Disclaimer
-
-- **Dual-licensed** under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
 - **Clean-room & no proprietary assets:** All file parsers and shader translation rules are written from scratch in Rust from independent format notes ([`docs/formats/`](docs/formats/)). No GPL code, Wallpaper Engine assets/shaders, or Live2D Cubism SDK binaries are bundled or redistributed.
 - **Trademark notice:** `Wallpaper Rust` is an independent open-source project and is **not affiliated with, endorsed by, or associated with** Wallpaper Engine, Steam, Valve Corporation, or Live2D Inc.
