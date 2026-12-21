@@ -9,7 +9,7 @@ mkdir -p "$OUT_DIR"
 echo "==> Building release binaries (frame-ui, frame-tools)..."
 cargo build --release -p frame-ui -p frame-tools
 
-STAGE="$OUT_DIR/frame-rust-${VERSION}-linux-${ARCH}"
+STAGE="$OUT_DIR/wallpaper-rust-${VERSION}-linux-${ARCH}"
 rm -rf "$STAGE"
 mkdir -p "$STAGE/usr/bin" \
          "$STAGE/usr/share/applications" \
@@ -24,7 +24,7 @@ install -m 0644 extensions/gnome-shell/metadata.json "$STAGE/usr/share/gnome-she
 install -m 0644 extensions/gnome-shell/extension.js "$STAGE/usr/share/gnome-shell/extensions/frame-rust@aliumutidiz.github.io/extension.js"
 
 echo "==> Creating .tar.gz archive..."
-tar -C "$OUT_DIR" -czf "$OUT_DIR/frame-rust-${VERSION}-linux-${ARCH}.tar.gz" "$(basename "$STAGE")"
+tar -C "$OUT_DIR" -czf "$OUT_DIR/wallpaper-rust-${VERSION}-linux-${ARCH}.tar.gz" "$(basename "$STAGE")"
 
 if command -v dpkg-deb >/dev/null 2>&1; then
     echo "==> Creating .deb package..."
@@ -59,7 +59,7 @@ if command -v appimagetool >/dev/null 2>&1; then
     cp packaging/frame-rust.desktop "$APPDIR/frame-rust.desktop"
     cp crates/ui/assets/logo.png "$APPDIR/frame-rust.png"
     ln -sf usr/bin/frame-ui "$APPDIR/AppRun"
-    appimagetool "$APPDIR" "$OUT_DIR/frame-rust-${VERSION}-${ARCH}.AppImage"
+    appimagetool "$APPDIR" "$OUT_DIR/wallpaper-rust-${VERSION}-${ARCH}.AppImage"
 fi
 
 echo "==> Done! Artifacts in $OUT_DIR:"

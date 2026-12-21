@@ -26,7 +26,7 @@ jobs:
       - name: Build .tar.gz archive
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          STAGE="dist/frame-rust-${VERSION}-linux-x86_64"
+          STAGE="dist/wallpaper-rust-${VERSION}-linux-x86_64"
           mkdir -p "$STAGE/usr/bin" "$STAGE/usr/share/applications" "$STAGE/etc/xdg/autostart" \
                    "$STAGE/usr/share/icons/hicolor/256x256/apps" \
                    "$STAGE/usr/share/gnome-shell/extensions/frame-rust@aliumutidiz.github.io"
@@ -36,11 +36,11 @@ jobs:
           cp packaging/frame-rust.png "$STAGE/usr/share/icons/hicolor/256x256/apps/frame-rust.png"
           cp extensions/gnome-shell/metadata.json extensions/gnome-shell/extension.js \
              "$STAGE/usr/share/gnome-shell/extensions/frame-rust@aliumutidiz.github.io/"
-          tar -C dist -czf "dist/frame-rust-${VERSION}-linux-x86_64.tar.gz" "$(basename "$STAGE")"
+          tar -C dist -czf "dist/wallpaper-rust-${VERSION}-linux-x86_64.tar.gz" "$(basename "$STAGE")"
       - name: Build AppImage
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          APPDIR="dist/frame-rust.AppDir"
+          APPDIR="dist/wallpaper-rust.AppDir"
           mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/256x256/apps"
           cp target/release/frame-ui target/release/frame-tools "$APPDIR/usr/bin/"
           cp packaging/frame-rust.desktop "$APPDIR/frame-rust.desktop"
@@ -48,7 +48,7 @@ jobs:
           ln -sf usr/bin/frame-ui "$APPDIR/AppRun"
           curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool
-          ARCH=x86_64 ./appimagetool --appimage-extract-and-run "$APPDIR" "dist/frame-rust-${VERSION}-x86_64.AppImage"
+          ARCH=x86_64 ./appimagetool --appimage-extract-and-run "$APPDIR" "dist/wallpaper-rust-${VERSION}-x86_64.AppImage"
       - name: Build .rpm package
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
@@ -81,15 +81,15 @@ jobs:
             - src: extensions/gnome-shell/extension.js
               dst: /usr/share/gnome-shell/extensions/frame-rust@aliumutidiz.github.io/extension.js
           EOF
-          ./nfpm package --packager rpm --target "dist/frame-rust-${VERSION}.x86_64.rpm"
+          ./nfpm package --packager rpm --target "dist/wallpaper-rust-${VERSION}.x86_64.rpm"
       - name: Upload Release Assets
         uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/wallpaper-rust_*_amd64.deb
-            dist/frame-rust-*-x86_64.AppImage
-            dist/frame-rust-*.x86_64.rpm
-            dist/frame-rust-*-linux-x86_64.tar.gz
+            dist/wallpaper-rust-*-x86_64.AppImage
+            dist/wallpaper-rust-*.x86_64.rpm
+            dist/wallpaper-rust-*-linux-x86_64.tar.gz
 
   windows-release:
     runs-on: windows-latest
@@ -106,7 +106,7 @@ jobs:
           $portable = "dist\WallpaperRust-$version-win64-portable"
           New-Item -ItemType Directory -Force -Path "$portable\bin" | Out-Null
           Copy-Item target\release\frame-ui.exe "dist\WallpaperRust-$version-win64.exe"
-          Copy-Item target\release\frame-tools.exe "dist\frame-tools-$version-win64.exe"
+          Copy-Item target\release\frame-tools.exe "dist\WallpaperRust-tools-$version-win64.exe"
           Copy-Item target\release\frame-ui.exe "$portable\WallpaperRust.exe"
           Copy-Item target\release\frame-tools.exe "$portable\bin\frame-tools.exe"
           Copy-Item LICENSE-MIT, LICENSE-APACHE, THIRD_PARTY_NOTICES.txt "$portable\"
@@ -116,5 +116,5 @@ jobs:
         with:
           files: |
             dist/WallpaperRust-*-win64.exe
-            dist/frame-tools-*-win64.exe
+            dist/WallpaperRust-tools-*-win64.exe
             dist/WallpaperRust-*-win64-portable.zip

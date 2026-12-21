@@ -34,8 +34,8 @@
 ### Linux
 Download from **[GitHub Releases](https://github.com/shauryavishwakarma-dev/EngineRust/releases/latest)**:
 - **Debian / Ubuntu / Pop!\_OS / Mint:** `sudo apt install ./wallpaper-rust_*_amd64.deb`
-- **Fedora / RHEL / openSUSE:** `sudo dnf install ./frame-rust-*.x86_64.rpm`
-- **Universal (any distro):** `chmod +x frame-rust-*-x86_64.AppImage && ./frame-rust-*-x86_64.AppImage`
+- **Fedora / RHEL / openSUSE:** `sudo dnf install ./wallpaper-rust-*.x86_64.rpm`
+- **Universal (any distro):** `chmod +x wallpaper-rust-*-x86_64.AppImage && ./wallpaper-rust-*-x86_64.AppImage`
 - **Autostart:** Installs `/etc/xdg/autostart/frame-rust.desktop` (`frame-ui --minimized`) to restore your last wallpaper on login (toggleable in Settings via `~/.config/autostart/frame-rust.desktop`).
 
 ### Windows
