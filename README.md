@@ -10,7 +10,6 @@
 
 <p align="center">
   <a href="https://github.com/shauryavishwakarma-dev/EngineRust/releases/latest"><img src="https://img.shields.io/github/v/release/shauryavishwakarma-dev/EngineRust?color=2ea043&label=release" alt="Latest Release" /></a>
-  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/platform-Linux%20%26%20Windows%2010%2F11-0078D4.svg" alt="Platform: Linux & Windows 10/11" />
   <img src="https://img.shields.io/badge/rust-edition%202024-orange.svg" alt="Rust Edition 2024" />
 </p>
