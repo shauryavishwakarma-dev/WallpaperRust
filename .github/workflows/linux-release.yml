@@ -1,0 +1,36 @@
+name: Linux Release & CI
+
+on:
+  push:
+    branches: [main, linux]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  verify-and-package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+            libwayland-dev libx11-dev libdbus-1-dev libvulkan-dev pkg-config \
+            libmpv2 dpkg-dev
+      - name: Format check
+        run: cargo fmt --check
+      - name: Clippy check
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test
+      - name: Build Linux packages
+        run: bash packaging/build-linux-packages.sh
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: frame-rust-linux-packages
+          path: dist/*

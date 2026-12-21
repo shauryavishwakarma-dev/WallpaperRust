@@ -1,0 +1,29 @@
+[package]
+name = "frame-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fontdue = "0.9.5"
+frame-audio = { path = "../audio" }
+frame-pkg = { path = "../pkg" }
+frame-scene = { path = "../scene" }
+frame-script = { path = "../script" }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+mocari = { version = "0.4.3", default-features = false }
+naga = { version = "31.0.1", features = ["glsl-in", "wgsl-out"] }
+pollster = "1.0.3"
+raw-window-handle = "0.6.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tracing = "0.1.44"
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulkan", "gles", "wgsl"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { version = "31.0.1", default-features = false, features = ["dx12"] }
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell"] }

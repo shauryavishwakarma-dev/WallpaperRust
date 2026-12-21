@@ -1,0 +1,1378 @@
+//! Developer CLI utilities (desktop embedding probes, GPU swapchain
+//! benchmarks, Phase 1 animated color runner, Phase 2 video runner, and future format tools).
+
+mod live2d;
+mod phase3;
+mod phase4a;
+mod phase4b;
+mod phase5;
+
+use std::collections::HashMap;
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use frame_audio::OtherAudioMonitor;
+#[cfg(target_os = "windows")]
+use frame_desktop_host::{
+    AppPauseRule, AppRuleBehavior, DesktopHost, DesktopHostConfig, FullscreenPauseScope,
+    MonitorInfo, PausePolicy, PixelRect, SurfaceCompositionHint, Synthetic24h2Host,
+    WallpaperWindow, enable_per_monitor_dpi_awareness, enumerate_monitors,
+    inspect_desktop_hierarchy, list_top_level_shell_windows, probe_and_prepare_desktop,
+    refresh_desktop_surface,
+};
+#[cfg(not(target_os = "windows"))]
+use frame_desktop_host::{
+    AppPauseRule, AppRuleBehavior, DesktopHost, DesktopHostConfig, FullscreenPauseScope,
+    PausePolicy, SurfaceCompositionHint, WallpaperWindow, enable_per_monitor_dpi_awareness,
+};
+use frame_render::{
+    AnimatedColorPipeline, Dx12PresentationMode, GpuContext, GpuContextConfig, GpuPowerProfile,
+    GraphicsBackendPreference, MonitorSurface,
+};
+use frame_scene::WallpaperProject;
+use frame_video::{MpvLibrary, MpvRenderBackend, VideoPlayer, VideoPlayerConfig, VideoScaleMode};
+
+fn main() -> ExitCode {
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unexpected panic");
+        eprintln!("Worker panic at {loc}: {msg}");
+    }));
+
+    let args: Vec<String> = env::args().skip(1).collect();
+    let cmd = args.first().map(String::as_str).unwrap_or("help");
+
+    let result = match cmd {
+        "probe-desktop" => cmd_probe_desktop(),
+        "test-gdi-embed" => {
+            let secs = parse_u64_flag(&args[1..], "--seconds", 2);
+            cmd_test_gdi_embed(secs)
+        }
+        "bench-wgpu-24h2" => cmd_bench_wgpu_24h2(),
+        "run-color" => cmd_run_color(&args[1..]),
+        "run-video" => cmd_run_video(&args[1..]),
+        "bench-video" => cmd_bench_video(&args[1..]),
+        "pkg-extract" => phase4a::cmd_pkg_extract(&args[1..]),
+        "tex-to-png" => phase4a::cmd_tex_to_png(&args[1..]),
+        "scene-dump" => phase4a::cmd_scene_dump(&args[1..]),
+        "shader-audit" => phase4a::cmd_shader_audit(&args[1..]),
+        "render-scene" => phase4b::cmd_render_scene(&args[1..]),
+        "compare" => phase4b::cmd_compare(&args[1..]),
+        "run-scene" => phase4b::cmd_run_scene(&args[1..]),
+        "render-live2d" => live2d::cmd_render_live2d(&args[1..]),
+        "run-live2d" => live2d::cmd_run_live2d(&args[1..]),
+        "run-web" => phase3::cmd_run_web(&args[1..]),
+        "test-web-shim" => phase3::cmd_test_web_shim(&args[1..]),
+        "probe-audio" => cmd_probe_audio(&args[1..]),
+        "list-library" => phase5::cmd_list_library(&args[1..]),
+        "show-config" => phase5::cmd_show_config(&args[1..]),
+        "run-app" => phase5::cmd_run_app(&args[1..]),
+        "run-wallpaper" => phase5::cmd_run_wallpaper(&args[1..]),
+        "help" | "--help" | "-h" => {
+            print_help();
+            Ok(())
+        }
+        other => {
+            eprintln!("Unknown subcommand: {other}");
+            print_help();
+            Err(format!("unknown command: {other}"))
+        }
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+pub(crate) fn parse_u64_flag(args: &[String], flag: &str, default_val: u64) -> u64 {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == flag
+            && let Some(val) = iter.next()
+            && let Ok(parsed) = val.parse::<u64>()
+        {
+            return parsed;
+        }
+    }
+    default_val
+}
+
+pub(crate) fn parse_opt_u64_flag(args: &[String], flag: &str) -> Option<u64> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == flag
+            && let Some(val) = iter.next()
+            && let Ok(parsed) = val.parse::<u64>()
+        {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_str_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == flag
+            && let Some(val) = iter.next()
+        {
+            return Some(val.as_str());
+        }
+    }
+    None
+}
+
+pub(crate) fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+pub(crate) fn install_ctrlc_flag() -> Result<Arc<AtomicBool>, String> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_handler = Arc::clone(&stop);
+    ctrlc::set_handler(move || {
+        stop_handler.store(true, Ordering::Release);
+    })
+    .map_err(|e| format!("failed to install Ctrl-C handler: {e}"))?;
+    Ok(stop)
+}
+
+#[cfg(target_os = "windows")]
+fn cmd_probe_desktop() -> Result<(), String> {
+    let dpi_set = enable_per_monitor_dpi_awareness();
+    println!("PerMonitorV2 DPI awareness enabled: {dpi_set}");
+
+    let monitors = enumerate_monitors().map_err(|e| e.to_string())?;
+    println!("Active monitors ({}):", monitors.len());
+    for m in &monitors {
+        println!(
+            "  {} [primary={}] bounds=({}, {})..({}, {}) [{}x{}] dpi={}x{} ({:.0}%)",
+            m.device_name,
+            m.is_primary,
+            m.bounds.left,
+            m.bounds.top,
+            m.bounds.right,
+            m.bounds.bottom,
+            m.bounds.width(),
+            m.bounds.height(),
+            m.dpi_x,
+            m.dpi_y,
+            m.scale_factor() * 100.0
+        );
+    }
+
+    let (total_top, shell_wins) = list_top_level_shell_windows();
+    println!("\nTop-level windows visible: {total_top}");
+    for (hwnd, cls) in &shell_wins {
+        println!("  0x{hwnd:X} {cls}");
+    }
+
+    println!("\n--- Before 0x052C ---");
+    let before = inspect_desktop_hierarchy().map_err(|e| e.to_string())?;
+    print!("{before}");
+
+    println!("\n--- After probe_and_prepare_desktop() ---");
+    let target = probe_and_prepare_desktop().map_err(|e| e.to_string())?;
+    println!("Selected embedding mode: {:?}", target.mode);
+    println!("Target parent HWND: 0x{:X}", target.parent_hwnd.0 as isize);
+    println!(
+        "Target insert_after HWND: {:?}",
+        target
+            .insert_after_hwnd
+            .map(|h| format!("0x{:X}", h.0 as isize))
+    );
+    print!("{}", target.snapshot);
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn cmd_test_gdi_embed(seconds: u64) -> Result<(), String> {
+    let _ = enable_per_monitor_dpi_awareness();
+    let monitors = enumerate_monitors().map_err(|e| e.to_string())?;
+    let target = probe_and_prepare_desktop().map_err(|e| e.to_string())?;
+
+    println!(
+        "Embedding {} GDI test window(s) via {:?} for {seconds}s...",
+        monitors.len(),
+        target.mode
+    );
+
+    let mut windows = Vec::with_capacity(monitors.len());
+    for (idx, mon) in monitors.into_iter().enumerate() {
+        let win =
+            WallpaperWindow::create_embedded(mon, &target, SurfaceCompositionHint::LayeredChild)
+                .map_err(|e| e.to_string())?;
+        let r = if idx % 2 == 0 { 32 } else { 20 };
+        let g = if idx % 2 == 0 { 110 } else { 150 };
+        let b = if idx % 2 == 0 { 180 } else { 110 };
+        win.fill_solid_gdi(r, g, b).map_err(|e| e.to_string())?;
+
+        let state = win.inspect_live_state();
+        println!(
+            "  Monitor {} -> HWND=0x{:X} parent={:?} prev_z={:?} screen_rect={:?} local_rect={:?}",
+            win.monitor().device_name,
+            state.hwnd,
+            state.parent.map(|h| format!("0x{h:X}")),
+            state.prev_in_z_order.map(|h| format!("0x{h:X}")),
+            state.screen_rect,
+            win.local_rect(),
+        );
+        windows.push(win);
+    }
+
+    thread::sleep(Duration::from_secs(seconds));
+    drop(windows);
+    refresh_desktop_surface(target.parent_hwnd);
+    println!("Cleaned up embedded GDI windows and refreshed desktop surface.");
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn cmd_bench_wgpu_24h2() -> Result<(), String> {
+    let _ = enable_per_monitor_dpi_awareness();
+    let bounds = PixelRect::new(0, 0, 1280, 720);
+    let synthetic = Synthetic24h2Host::create(bounds).map_err(|e| e.to_string())?;
+    let target = synthetic.as_embed_target();
+
+    let cases = [
+        (
+            "A: DX12 DxgiFromVisual (DirectComposition) + DirectCompositionChild (WS_EX_NOREDIRECTIONBITMAP)",
+            GraphicsBackendPreference::Dx12,
+            Dx12PresentationMode::DirectCompositionVisual,
+            SurfaceCompositionHint::DirectCompositionChild,
+        ),
+        (
+            "B: DX12 DxgiFromVisual (DirectComposition) + LayeredChild (WS_EX_LAYERED)",
+            GraphicsBackendPreference::Dx12,
+            Dx12PresentationMode::DirectCompositionVisual,
+            SurfaceCompositionHint::LayeredChild,
+        ),
+        (
+            "C: DX12 DxgiFromHwnd + LayeredChild (WS_EX_LAYERED)",
+            GraphicsBackendPreference::Dx12,
+            Dx12PresentationMode::HwndSwapchain,
+            SurfaceCompositionHint::LayeredChild,
+        ),
+        (
+            "D: DX12 DxgiFromHwnd + DirectCompositionChild (WS_EX_NOREDIRECTIONBITMAP)",
+            GraphicsBackendPreference::Dx12,
+            Dx12PresentationMode::HwndSwapchain,
+            SurfaceCompositionHint::DirectCompositionChild,
+        ),
+        (
+            "E: Vulkan + LayeredChild (WS_EX_LAYERED)",
+            GraphicsBackendPreference::Vulkan,
+            Dx12PresentationMode::HwndSwapchain,
+            SurfaceCompositionHint::LayeredChild,
+        ),
+    ];
+
+    println!("=== Windows 11 24H2 Swapchain x Child-Style Empirical Matrix ===");
+    println!(
+        "Synthetic 24H2 parent=0x{:X} (WS_EX_NOREDIRECTIONBITMAP), overlay=0x{:X} (WS_EX_LAYERED)\n",
+        synthetic.parent_hwnd_isize(),
+        synthetic.overlay_hwnd_isize()
+    );
+
+    for (label, backend, pres_mode, comp_hint) in cases {
+        println!("[{label}]");
+        let mon = MonitorInfo {
+            device_name: "SYNTHETIC_DISPLAY1".to_string(),
+            handle: 1,
+            bounds,
+            work_area: bounds,
+            dpi_x: 96,
+            dpi_y: 96,
+            is_primary: true,
+        };
+        let win = match WallpaperWindow::create_embedded(mon, &target, comp_hint) {
+            Ok(w) => w,
+            Err(err) => {
+                println!("  FAIL create_embedded: {err}\n");
+                continue;
+            }
+        };
+        let live = win.inspect_live_state();
+        let z_ok = live.parent == Some(synthetic.parent_hwnd_isize())
+            && live.prev_in_z_order == Some(synthetic.overlay_hwnd_isize());
+        println!(
+            "  Embed Z-order behind overlay: {z_ok} (parent={:?}, prev_z={:?})",
+            live.parent.map(|h| format!("0x{h:X}")),
+            live.prev_in_z_order.map(|h| format!("0x{h:X}")),
+        );
+
+        let cfg = GpuContextConfig {
+            backend,
+            dx12_presentation: pres_mode,
+            power_profile: GpuPowerProfile::LowPower,
+            allow_software_fallback: true,
+        };
+        let instance = GpuContext::create_instance(cfg);
+        // SAFETY: `mon_surface` is explicitly dropped before `win` at the end of this iteration.
+        let raw_surface = match unsafe { GpuContext::create_surface_for_window(&instance, &win) } {
+            Ok(s) => s,
+            Err(err) => {
+                println!("  FAIL create_surface: {err}\n");
+                continue;
+            }
+        };
+        let gpu = match GpuContext::new(instance, Some(&raw_surface), cfg) {
+            Ok(g) => g,
+            Err(err) => {
+                println!("  FAIL GpuContext::new: {err}\n");
+                drop(raw_surface);
+                continue;
+            }
+        };
+        let summary = gpu.summary();
+        println!(
+            "  Adapter: {} ({:?}, {:?})",
+            summary.name, summary.backend, summary.device_type
+        );
+
+        let config_preview = match gpu.build_surface_config(&raw_surface, 1280, 720) {
+            Ok(c) => c,
+            Err(err) => {
+                println!("  FAIL build_surface_config: {err}\n");
+                drop(raw_surface);
+                continue;
+            }
+        };
+        let pipeline = AnimatedColorPipeline::new(gpu.device(), config_preview.format);
+        let mut mon_surface = match MonitorSurface::new(&gpu, &pipeline, raw_surface, 1280, 720, 0)
+        {
+            Ok(s) => s,
+            Err(err) => {
+                println!("  FAIL MonitorSurface::new: {err}\n");
+                continue;
+            }
+        };
+
+        let frames = 30usize;
+        let t0 = Instant::now();
+        let mut render_ok = true;
+        for i in 0..frames {
+            if let Err(err) = mon_surface.render_animated_frame(
+                &gpu,
+                &pipeline,
+                i as f32 * 0.016,
+                Some((0.5, 0.5)),
+            ) {
+                println!("  FAIL render frame {i}: {err}");
+                render_ok = false;
+                break;
+            }
+        }
+        let elapsed = t0.elapsed();
+
+        mon_surface.resize(&gpu, 1920, 1080);
+        let resize_ok = mon_surface
+            .render_animated_frame(&gpu, &pipeline, 1.0, Some((0.25, 0.75)))
+            .is_ok();
+
+        println!(
+            "  Result: render_ok={render_ok}, resize_ok={resize_ok}, device_lost={}, avg_frame={:.2} ms (format={:?})\n",
+            gpu.is_device_lost(),
+            elapsed.as_secs_f64() * 1000.0 / frames as f64,
+            mon_surface.format()
+        );
+
+        drop(mon_surface);
+        drop(pipeline);
+        drop(gpu);
+        drop(win);
+    }
+
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn cmd_bench_video(_args: &[String]) -> Result<(), String> {
+    Err("bench-video is a Windows D3D11/Synthetic24h2Host benchmark command".to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn cmd_probe_desktop() -> Result<(), String> {
+    Err("probe-desktop is a Windows Progman/WorkerW diagnostic command".to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn cmd_test_gdi_embed(_seconds: u64) -> Result<(), String> {
+    Err("test-gdi-embed is a Windows GDI diagnostic command".to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn cmd_bench_wgpu_24h2() -> Result<(), String> {
+    Err("bench-wgpu-24h2 is a Windows 11 24H2 diagnostic command".to_string())
+}
+
+struct RenderBundle {
+    gpu: GpuContext,
+    pipeline: AnimatedColorPipeline,
+    surfaces: HashMap<String, MonitorSurface>,
+}
+
+impl RenderBundle {
+    fn build(host: &DesktopHost, gpu_cfg: GpuContextConfig) -> Result<Self, String> {
+        let windows = host.windows();
+        let first_win = windows
+            .first()
+            .ok_or_else(|| "DesktopHost has no monitor windows".to_string())?;
+
+        let instance = GpuContext::create_instance(gpu_cfg);
+        // SAFETY: `RenderBundle` is always dropped before `DesktopHost` (and cleared on hotplug
+        // before removed windows are dropped).
+        let first_surface = unsafe { GpuContext::create_surface_for_window(&instance, first_win) }
+            .map_err(|e| e.to_string())?;
+        let gpu =
+            GpuContext::new(instance, Some(&first_surface), gpu_cfg).map_err(|e| e.to_string())?;
+        let first_cfg = gpu
+            .build_surface_config(
+                &first_surface,
+                first_win.monitor().bounds.width(),
+                first_win.monitor().bounds.height(),
+            )
+            .map_err(|e| e.to_string())?;
+        let pipeline = AnimatedColorPipeline::new(gpu.device(), first_cfg.format);
+
+        let mut surfaces = HashMap::with_capacity(windows.len());
+        let first_ms = MonitorSurface::new(
+            &gpu,
+            &pipeline,
+            first_surface,
+            first_win.monitor().bounds.width(),
+            first_win.monitor().bounds.height(),
+            0,
+        )
+        .map_err(|e| e.to_string())?;
+        surfaces.insert(first_win.monitor().device_name.clone(), first_ms);
+
+        for (idx, win) in windows.iter().enumerate().skip(1) {
+            // SAFETY: `surfaces` is strictly dropped before `host` drops its windows.
+            let surf = unsafe { GpuContext::create_surface_for_window(gpu.instance(), win) }
+                .map_err(|e| e.to_string())?;
+            let ms = MonitorSurface::new(
+                &gpu,
+                &pipeline,
+                surf,
+                win.monitor().bounds.width(),
+                win.monitor().bounds.height(),
+                idx,
+            )
+            .map_err(|e| e.to_string())?;
+            surfaces.insert(win.monitor().device_name.clone(), ms);
+        }
+
+        Ok(Self {
+            gpu,
+            pipeline,
+            surfaces,
+        })
+    }
+
+    fn sync_with_host(&mut self, host: &DesktopHost) -> Result<(), String> {
+        let active_names: HashMap<&str, (usize, &WallpaperWindow)> = host
+            .windows()
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (w.monitor().device_name.as_str(), (i, w)))
+            .collect();
+
+        self.surfaces
+            .retain(|name, _| active_names.contains_key(name.as_str()));
+
+        for (name, (idx, win)) in active_names {
+            let w = win.monitor().bounds.width();
+            let h = win.monitor().bounds.height();
+            if let Some(ms) = self.surfaces.get_mut(name) {
+                ms.resize(&self.gpu, w, h);
+            } else {
+                // SAFETY: `self.surfaces` is cleared before `host` drops windows.
+                let surf =
+                    unsafe { GpuContext::create_surface_for_window(self.gpu.instance(), win) }
+                        .map_err(|e| e.to_string())?;
+                let ms = MonitorSurface::new(&self.gpu, &self.pipeline, surf, w, h, idx)
+                    .map_err(|e| e.to_string())?;
+                self.surfaces.insert(name.to_string(), ms);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn cmd_run_color(args: &[String]) -> Result<(), String> {
+    let fps = parse_u64_flag(args, "--fps", 30).clamp(1, 240);
+    let max_seconds = parse_opt_u64_flag(args, "--seconds");
+    let synthetic = has_flag(args, "--synthetic");
+
+    let dx12_presentation = match parse_str_flag(args, "--presentation").unwrap_or("visual") {
+        "visual" => Dx12PresentationMode::DirectCompositionVisual,
+        "hwnd" => Dx12PresentationMode::HwndSwapchain,
+        other => {
+            return Err(format!(
+                "invalid --presentation `{other}` (use visual|hwnd)"
+            ));
+        }
+    };
+    let composition_hint = match parse_str_flag(args, "--child-style").unwrap_or("dcomp") {
+        "dcomp" => SurfaceCompositionHint::DirectCompositionChild,
+        "layered" => SurfaceCompositionHint::LayeredChild,
+        other => {
+            return Err(format!(
+                "invalid --child-style `{other}` (use dcomp|layered)"
+            ));
+        }
+    };
+    let fullscreen_scope = match parse_str_flag(args, "--pause-mode").unwrap_or("per-monitor") {
+        "per-monitor" => FullscreenPauseScope::PerMonitor,
+        "all" => FullscreenPauseScope::AllMonitors,
+        other => {
+            return Err(format!(
+                "invalid --pause-mode `{other}` (use per-monitor|all)"
+            ));
+        }
+    };
+
+    let pause_policy = if has_flag(args, "--no-pause") || synthetic {
+        PausePolicy::disabled()
+    } else {
+        PausePolicy {
+            fullscreen_scope,
+            ..PausePolicy::default()
+        }
+    };
+
+    let stop = install_ctrlc_flag()?;
+
+    let host_cfg = DesktopHostConfig {
+        composition_hint,
+        pause_policy,
+        enable_raw_mouse_input: true,
+        synthetic_host: synthetic,
+        target_monitor: parse_str_flag(args, "--monitor").map(str::to_string),
+        ..DesktopHostConfig::default()
+    };
+    let mut host = DesktopHost::new(host_cfg).map_err(|e| e.to_string())?;
+
+    let gpu_cfg = GpuContextConfig {
+        backend: GraphicsBackendPreference::default_for_platform(),
+        dx12_presentation,
+        power_profile: GpuPowerProfile::LowPower,
+        allow_software_fallback: true,
+    };
+    let mut bundle = RenderBundle::build(&host, gpu_cfg)?;
+
+    println!(
+        "frame-rust Phase 1 animated wallpaper running ({} monitor(s), mode={:?}, adapter={} [{:?}], target={} FPS, initial_pause={:?}). Press Ctrl-C to stop.",
+        host.windows().len(),
+        host.embed_target().mode,
+        bundle.gpu.summary().name,
+        bundle.gpu.summary().device_type,
+        fps,
+        host.pause_states(),
+    );
+
+    let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
+    let pause_poll_interval = Duration::from_millis(500);
+    let start = Instant::now();
+    let mut last_pause_check = Instant::now();
+    let mut rendered_frames: u64 = 0;
+
+    while !stop.load(Ordering::Acquire) {
+        if let Some(secs) = max_seconds
+            && start.elapsed() >= Duration::from_secs(secs)
+        {
+            break;
+        }
+
+        let frame_start = Instant::now();
+        let check_pause = last_pause_check.elapsed() >= pause_poll_interval;
+        if check_pause {
+            last_pause_check = frame_start;
+        }
+
+        let events = host.poll_events(check_pause).map_err(|e| e.to_string())?;
+        if events.quit_requested {
+            break;
+        }
+
+        if !events.topology_diff.is_empty() || events.explorer_reattached {
+            bundle.sync_with_host(&host)?;
+        }
+
+        if bundle.gpu.is_device_lost() {
+            println!("GPU device lost detected; recreating GPU context and swapchains...");
+            drop(bundle);
+            bundle = RenderBundle::build(&host, gpu_cfg)?;
+        }
+
+        if events.all_monitors_paused() {
+            // Zero GPU submission and kernel-level sleep when every monitor is paused.
+            host.wait_for_events(250);
+            continue;
+        }
+
+        let elapsed_sec = start.elapsed().as_secs_f32();
+        let cursor = host.last_cursor().cloned();
+
+        for win in host.windows() {
+            let name = &win.monitor().device_name;
+            let paused = events.pause_states.get(name).is_some_and(|r| r.is_paused());
+            if paused {
+                continue;
+            }
+            let cursor_norm = cursor.as_ref().and_then(|c| {
+                if c.monitor_device == *name {
+                    Some(c.normalized_xy)
+                } else {
+                    None
+                }
+            });
+            if let Some(surface) = bundle.surfaces.get(name)
+                && let Err(err) = surface.render_animated_frame(
+                    &bundle.gpu,
+                    &bundle.pipeline,
+                    elapsed_sec,
+                    cursor_norm,
+                )
+            {
+                eprintln!("Render warning on {name}: {err}");
+            }
+        }
+        rendered_frames += 1;
+
+        let spent = frame_start.elapsed();
+        if let Some(remaining) = frame_interval.checked_sub(spent) {
+            let wait_ms = remaining.as_millis().min(u128::from(u32::MAX)) as u32;
+            if wait_ms > 0 {
+                host.wait_for_events(wait_ms);
+            }
+        }
+    }
+
+    // Strict drop ordering: GPU surfaces MUST drop before DesktopHost destroys HWNDs!
+    drop(bundle);
+    drop(host);
+    println!(
+        "Stopped cleanly after {:.2}s ({rendered_frames} frame ticks). Desktop surface restored.",
+        start.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
+
+pub(crate) fn build_pause_policy(
+    settings: &frame_scene::AppSettings,
+    fullscreen_scope: FullscreenPauseScope,
+) -> PausePolicy {
+    let app_rules = settings
+        .app_rules
+        .iter()
+        .map(|r| AppPauseRule {
+            exe_name: r.exe_name.clone(),
+            behavior: match r.action {
+                frame_scene::AppRuleAction::Pause => AppRuleBehavior::Pause,
+                frame_scene::AppRuleAction::KeepRunning => AppRuleBehavior::KeepRunning,
+                frame_scene::AppRuleAction::Mute => AppRuleBehavior::Mute,
+            },
+        })
+        .collect();
+    PausePolicy {
+        pause_on_fullscreen: settings.pause_on_fullscreen,
+        pause_on_maximized: settings.pause_on_maximized,
+        pause_on_battery_saver: settings.pause_on_battery_saver,
+        pause_on_battery: settings.pause_on_battery,
+        fullscreen_scope,
+        app_rules,
+        ..PausePolicy::default()
+    }
+}
+
+fn resolve_video_input(raw_path: &str) -> Result<(PathBuf, Option<String>), String> {
+    let path = Path::new(raw_path);
+    if path.is_dir() {
+        let project = WallpaperProject::load_or_infer_from_dir(path).ok_or_else(|| {
+            format!(
+                "no video or image file found in `{}` (and project.json is missing/unreadable)",
+                path.display()
+            )
+        })?;
+        let media_path = project
+            .resolve_entry_path(path)
+            .ok()
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                std::fs::read_dir(path)
+                    .ok()?
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| {
+                        p.is_file()
+                            && !p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.to_ascii_lowercase().starts_with("preview."))
+                            && p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                                matches!(
+                                    ext.to_ascii_lowercase().as_str(),
+                                    "mp4"
+                                        | "webm"
+                                        | "mkv"
+                                        | "mov"
+                                        | "avi"
+                                        | "m4v"
+                                        | "wmv"
+                                        | "gif"
+                                        | "png"
+                                        | "jpg"
+                                        | "jpeg"
+                                        | "webp"
+                                )
+                            })
+                    })
+            })
+            .ok_or_else(|| {
+                format!(
+                    "video entry `{}` not found inside `{}`",
+                    project.file,
+                    path.display()
+                )
+            })?;
+        Ok((media_path, Some(project.title)))
+    } else {
+        Ok((path.to_path_buf(), None))
+    }
+}
+
+fn cmd_run_video(args: &[String]) -> Result<(), String> {
+    let input = args
+        .first()
+        .filter(|a| !a.starts_with("--"))
+        .ok_or_else(|| "missing <video-or-project-dir> argument for `run-video`".to_string())?;
+    let flag_args = &args[1..];
+
+    let (media_path, project_title) = resolve_video_input(input)?;
+    if !media_path.exists() {
+        return Err(format!(
+            "video media file not found: `{}`",
+            media_path.display()
+        ));
+    }
+
+    let scale_str = parse_str_flag(flag_args, "--scale").unwrap_or("fill");
+    let scale_mode = VideoScaleMode::parse(scale_str)
+        .ok_or_else(|| format!("invalid --scale `{scale_str}` (use fill|fit|stretch|center)"))?;
+
+    let backend_str = parse_str_flag(flag_args, "--backend").unwrap_or("gpu-next-zero-copy");
+    let backend = MpvRenderBackend::parse(backend_str).ok_or_else(|| {
+        format!(
+            "invalid --backend `{backend_str}` (use gpu-next-zero-copy|gpu-next-copy|gpu-d3d11|software)"
+        )
+    })?;
+
+    let volume = parse_str_flag(flag_args, "--volume")
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(50.0);
+    let speed = parse_str_flag(flag_args, "--speed")
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(1.0);
+    let muted = !has_flag(flag_args, "--unmute");
+    let mpv_dll = parse_str_flag(flag_args, "--mpv-dll").map(Path::new);
+    let d3d11_adapter = parse_str_flag(flag_args, "--adapter").map(str::to_string);
+    let max_seconds = parse_opt_u64_flag(flag_args, "--seconds");
+    let synthetic = has_flag(flag_args, "--synthetic");
+
+    let composition_hint = match parse_str_flag(flag_args, "--child-style").unwrap_or("dcomp") {
+        "dcomp" => SurfaceCompositionHint::DirectCompositionChild,
+        "layered" => SurfaceCompositionHint::LayeredChild,
+        other => {
+            return Err(format!(
+                "invalid --child-style `{other}` (use dcomp|layered)"
+            ));
+        }
+    };
+    let fullscreen_scope = match parse_str_flag(flag_args, "--pause-mode").unwrap_or("per-monitor")
+    {
+        "per-monitor" => FullscreenPauseScope::PerMonitor,
+        "all" => FullscreenPauseScope::AllMonitors,
+        other => {
+            return Err(format!(
+                "invalid --pause-mode `{other}` (use per-monitor|all)"
+            ));
+        }
+    };
+    let saved_settings =
+        frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
+            .unwrap_or_default();
+    let pause_policy = if has_flag(flag_args, "--no-pause") || synthetic {
+        PausePolicy::disabled()
+    } else {
+        build_pause_policy(&saved_settings, fullscreen_scope)
+    };
+    let watch_other_audio = !muted && !synthetic && saved_settings.mute_on_other_audio;
+
+    let force_builtin_media = has_flag(flag_args, "--builtin-media");
+    let mpv_lib = if force_builtin_media || frame_web::is_image_media_path(&media_path) {
+        None
+    } else {
+        MpvLibrary::load(mpv_dll).ok()
+    };
+    let ready_event = parse_str_flag(flag_args, "--ready-event").map(str::to_string);
+    let span_all = has_flag(flag_args, "--span");
+    let Some(mpv_lib) = mpv_lib else {
+        return run_media_with_builtin_webview(
+            &media_path,
+            project_title.as_deref(),
+            scale_mode,
+            muted,
+            volume,
+            speed,
+            composition_hint,
+            pause_policy,
+            watch_other_audio,
+            synthetic,
+            parse_str_flag(flag_args, "--monitor").map(str::to_string),
+            span_all,
+            ready_event.as_deref(),
+            max_seconds,
+        );
+    };
+    let stop = install_ctrlc_flag()?;
+
+    let mut host = DesktopHost::new(DesktopHostConfig {
+        composition_hint,
+        pause_policy,
+        enable_raw_mouse_input: false,
+        synthetic_host: synthetic,
+        target_monitor: parse_str_flag(flag_args, "--monitor").map(str::to_string),
+        start_hidden: ready_event.is_some(),
+        span_all_monitors: span_all,
+    })
+    .map_err(|e| e.to_string())?;
+
+    let player_cfg = VideoPlayerConfig {
+        backend,
+        scale_mode,
+        muted,
+        volume,
+        speed,
+        loop_file: true,
+        d3d11_adapter,
+    };
+
+    let mut players: HashMap<String, VideoPlayer> = HashMap::new();
+    for win in host.windows() {
+        let player = VideoPlayer::attach_to_hwnd(&mpv_lib, win.hwnd_isize(), player_cfg.clone())
+            .map_err(|e| e.to_string())?;
+        player.load_file(&media_path).map_err(|e| e.to_string())?;
+        players.insert(win.monitor().device_name.clone(), player);
+    }
+
+    let (api_maj, api_min) = mpv_lib.api_version();
+    println!(
+        "frame-rust Phase 2 video wallpaper running ({} monitor(s), title={:?}, media=`{}`, libmpv {}.{} from `{}`, backend={:?}, scale={:?}). Press Ctrl-C to stop.",
+        players.len(),
+        project_title.as_deref().unwrap_or("<direct file>"),
+        media_path.display(),
+        api_maj,
+        api_min,
+        mpv_lib.loaded_path().display(),
+        backend,
+        scale_mode,
+    );
+
+    if ready_event.is_some() {
+        host.reveal_windows();
+    }
+    if let Some(ev) = ready_event.as_deref() {
+        frame_desktop_host::signal_named_event(ev);
+    }
+    frame_desktop_host::lower_process_priority_below_normal();
+
+    let mut other_audio_mon = watch_other_audio.then(OtherAudioMonitor::start);
+    let start = Instant::now();
+    let pause_poll_interval = Duration::from_millis(500);
+    let mut last_pause_check = Instant::now();
+    let mut logged_stats = false;
+    let mut was_all_paused = false;
+
+    while !stop.load(Ordering::Acquire) {
+        if let Some(secs) = max_seconds
+            && start.elapsed() >= Duration::from_secs(secs)
+        {
+            break;
+        }
+
+        let check_pause = last_pause_check.elapsed() >= pause_poll_interval;
+        if check_pause {
+            last_pause_check = Instant::now();
+        }
+
+        let events = host.poll_events(check_pause).map_err(|e| e.to_string())?;
+        if events.quit_requested {
+            break;
+        }
+
+        if !events.topology_diff.is_empty() {
+            for removed in &events.topology_diff.removed {
+                players.remove(removed);
+            }
+            for added in &events.topology_diff.added {
+                if let Some(win) = host
+                    .windows()
+                    .iter()
+                    .find(|w| w.monitor().device_name == added.device_name)
+                {
+                    let player =
+                        VideoPlayer::attach_to_hwnd(&mpv_lib, win.hwnd_isize(), player_cfg.clone())
+                            .map_err(|e| e.to_string())?;
+                    player.load_file(&media_path).map_err(|e| e.to_string())?;
+                    players.insert(added.device_name.clone(), player);
+                }
+            }
+        }
+
+        let other_audio_active = other_audio_mon
+            .as_ref()
+            .is_some_and(OtherAudioMonitor::is_other_app_playing);
+        let eff_muted = muted || events.app_rule_mute || other_audio_active;
+        for (name, player) in &mut players {
+            let _ = player.drain_events();
+            let should_pause = events.pause_states.get(name).is_some_and(|r| r.is_paused());
+            if let Err(err) = player.set_paused(should_pause) {
+                eprintln!("Pause update warning on {name}: {err}");
+            }
+            let _ = player.set_muted(eff_muted);
+        }
+
+        if !logged_stats && start.elapsed() >= Duration::from_millis(1200) {
+            logged_stats = true;
+            for (name, player) in &players {
+                let st = player.query_stats();
+                println!(
+                    "  [{name}] vo={:?} hwdec={:?} size={:?}x{:?} fps={:?} dropped={:?}",
+                    st.active_vo,
+                    st.active_hwdec,
+                    st.video_width,
+                    st.video_height,
+                    st.estimated_fps,
+                    st.dropped_frames,
+                );
+            }
+        }
+
+        if events.all_monitors_paused() {
+            if !was_all_paused {
+                was_all_paused = true;
+                frame_desktop_host::trim_process_working_set();
+            }
+        } else {
+            was_all_paused = false;
+        }
+
+        // Video decoding/presentation runs on mpv's own GPU thread; host thread sleeps
+        // cleanly in the OS kernel with ~0.0% CPU usage!
+        host.wait_for_events(500);
+    }
+
+    if let Some(ref mut mon) = other_audio_mon {
+        mon.stop();
+    }
+    // Strict drop ordering: tear down mpv players BEFORE destroying HWNDs!
+    drop(players);
+    drop(host);
+    println!(
+        "Stopped video wallpaper cleanly after {:.2}s. Desktop surface restored.",
+        start.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_media_with_builtin_webview(
+    media_path: &Path,
+    project_title: Option<&str>,
+    scale_mode: VideoScaleMode,
+    muted: bool,
+    volume: f64,
+    speed: f64,
+    composition_hint: SurfaceCompositionHint,
+    pause_policy: PausePolicy,
+    watch_other_audio: bool,
+    synthetic: bool,
+    target_monitor: Option<String>,
+    span_all_monitors: bool,
+    ready_event: Option<&str>,
+    max_seconds: Option<u64>,
+) -> Result<(), String> {
+    let _ = enable_per_monitor_dpi_awareness();
+    let stop = install_ctrlc_flag()?;
+    let mut host = DesktopHost::new(DesktopHostConfig {
+        composition_hint,
+        pause_policy,
+        enable_raw_mouse_input: false,
+        synthetic_host: synthetic,
+        target_monitor,
+        start_hidden: ready_event.is_some(),
+        span_all_monitors,
+    })
+    .map_err(|e| e.to_string())?;
+
+    let object_fit = match scale_mode {
+        VideoScaleMode::Fill => "cover",
+        VideoScaleMode::Fit => "contain",
+        VideoScaleMode::Stretch => "fill",
+        VideoScaleMode::Center => "none",
+    };
+    let vol_norm = (volume / 100.0).clamp(0.0, 1.0);
+    let mut views: HashMap<String, frame_web::MediaWallpaperView> = HashMap::new();
+    for win in host.windows() {
+        let cfg = frame_web::MediaWallpaperConfig {
+            media_path: media_path.to_path_buf(),
+            width: win.monitor().bounds.width(),
+            height: win.monitor().bounds.height(),
+            object_fit: object_fit.to_string(),
+            muted: muted || synthetic,
+            volume: vol_norm,
+            speed,
+        };
+        let view =
+            frame_web::MediaWallpaperView::build_for_window(win, cfg).map_err(|e| e.to_string())?;
+        views.insert(win.monitor().device_name.clone(), view);
+    }
+
+    println!(
+        "frame-rust built-in zero-DLL media wallpaper running ({} monitor(s), title={:?}, media=`{}`, fit={}, mode={:?}). Press Ctrl-C to stop.",
+        views.len(),
+        project_title.unwrap_or("<direct file>"),
+        media_path.display(),
+        object_fit,
+        host.embed_target().mode,
+    );
+
+    if let Some(ev) = ready_event {
+        host.reveal_windows();
+        frame_desktop_host::signal_named_event(ev);
+    }
+    frame_desktop_host::lower_process_priority_below_normal();
+
+    let mut other_audio_mon = (watch_other_audio && !frame_web::is_image_media_path(media_path))
+        .then(OtherAudioMonitor::start);
+    let start = Instant::now();
+    let pause_poll_interval = Duration::from_millis(500);
+    let mut last_pause_check = Instant::now();
+    let mut was_all_paused = false;
+    let mut did_post_load_trim = false;
+
+    while !stop.load(Ordering::Acquire) {
+        if let Some(secs) = max_seconds
+            && start.elapsed() >= Duration::from_secs(secs)
+        {
+            break;
+        }
+        let check_pause = last_pause_check.elapsed() >= pause_poll_interval;
+        if check_pause {
+            last_pause_check = Instant::now();
+        }
+        let events = host.poll_events(check_pause).map_err(|e| e.to_string())?;
+        if events.quit_requested {
+            break;
+        }
+        if !events.topology_diff.is_empty() {
+            for removed in &events.topology_diff.removed {
+                views.remove(removed);
+            }
+            for win in host.windows() {
+                let dev = &win.monitor().device_name;
+                if let Some(view) = views.get(dev) {
+                    view.resize(win.monitor().bounds.width(), win.monitor().bounds.height());
+                } else {
+                    let cfg = frame_web::MediaWallpaperConfig {
+                        media_path: media_path.to_path_buf(),
+                        width: win.monitor().bounds.width(),
+                        height: win.monitor().bounds.height(),
+                        object_fit: object_fit.to_string(),
+                        muted: muted || synthetic,
+                        volume: vol_norm,
+                        speed,
+                    };
+                    if let Ok(view) = frame_web::MediaWallpaperView::build_for_window(win, cfg) {
+                        views.insert(dev.clone(), view);
+                    }
+                }
+            }
+        }
+        let other_audio_active = other_audio_mon
+            .as_ref()
+            .is_some_and(OtherAudioMonitor::is_other_app_playing);
+        let eff_muted = muted || synthetic || events.app_rule_mute || other_audio_active;
+        for (name, view) in &mut views {
+            let should_pause = events.pause_states.get(name).is_some_and(|r| r.is_paused());
+            view.set_paused(should_pause);
+            view.set_muted(eff_muted);
+        }
+        if !did_post_load_trim && start.elapsed() >= Duration::from_secs(4) {
+            did_post_load_trim = true;
+            frame_desktop_host::lower_process_tree_priority_below_normal();
+            frame_desktop_host::trim_process_tree_working_sets();
+        }
+        if events.all_monitors_paused() {
+            if !was_all_paused {
+                was_all_paused = true;
+                frame_desktop_host::trim_process_tree_working_sets();
+            }
+            host.wait_for_events(500);
+        } else {
+            was_all_paused = false;
+            host.wait_for_events(500);
+        }
+    }
+
+    if let Some(ref mut mon) = other_audio_mon {
+        mon.stop();
+    }
+    drop(views);
+    drop(host);
+    println!("Stopped built-in media wallpaper cleanly.");
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn cmd_bench_video(args: &[String]) -> Result<(), String> {
+    let input = args
+        .first()
+        .filter(|a| !a.starts_with("--"))
+        .ok_or_else(|| "missing <video-or-project-dir> argument for `bench-video`".to_string())?;
+    let flag_args = &args[1..];
+    let (media_path, _) = resolve_video_input(input)?;
+    if !media_path.exists() {
+        return Err(format!(
+            "video media file not found: `{}`",
+            media_path.display()
+        ));
+    }
+
+    let seconds = parse_u64_flag(flag_args, "--seconds", 3);
+    let mpv_dll = parse_str_flag(flag_args, "--mpv-dll").map(Path::new);
+    let mpv_lib = MpvLibrary::load(mpv_dll).map_err(|e| e.to_string())?;
+
+    let _ = enable_per_monitor_dpi_awareness();
+    let bounds = PixelRect::new(0, 0, 1280, 720);
+    let synthetic = Synthetic24h2Host::create(bounds).map_err(|e| e.to_string())?;
+    let target = synthetic.as_embed_target();
+
+    let cases = [
+        (
+            "A: gpu-next + d3d11 + d3d11va zero-copy + WS_EX_NOREDIRECTIONBITMAP",
+            MpvRenderBackend::GpuNextD3d11ZeroCopy,
+            SurfaceCompositionHint::DirectCompositionChild,
+        ),
+        (
+            "B: gpu-next + d3d11 + d3d11va zero-copy + WS_EX_LAYERED",
+            MpvRenderBackend::GpuNextD3d11ZeroCopy,
+            SurfaceCompositionHint::LayeredChild,
+        ),
+        (
+            "C: gpu-next + d3d11 + d3d11va copy + WS_EX_NOREDIRECTIONBITMAP",
+            MpvRenderBackend::GpuNextD3d11Copy,
+            SurfaceCompositionHint::DirectCompositionChild,
+        ),
+        (
+            "D: gpu + d3d11 + d3d11va + WS_EX_NOREDIRECTIONBITMAP",
+            MpvRenderBackend::GpuD3d11,
+            SurfaceCompositionHint::DirectCompositionChild,
+        ),
+    ];
+
+    println!("=== Phase 2 libmpv Windows 11 24H2 D3D11 Benchmark ({seconds}s/case) ===");
+    println!(
+        "DLL: `{}` (API {}.{}), media: `{}`\n",
+        mpv_lib.loaded_path().display(),
+        mpv_lib.api_version().0,
+        mpv_lib.api_version().1,
+        media_path.display()
+    );
+
+    for (label, backend, comp_hint) in cases {
+        println!("[{label}]");
+        let mon = MonitorInfo {
+            device_name: "SYNTHETIC_DISPLAY1".to_string(),
+            handle: 1,
+            bounds,
+            work_area: bounds,
+            dpi_x: 96,
+            dpi_y: 96,
+            is_primary: true,
+        };
+        let win =
+            WallpaperWindow::create_embedded(mon, &target, comp_hint).map_err(|e| e.to_string())?;
+        let cfg = VideoPlayerConfig {
+            backend,
+            ..VideoPlayerConfig::default()
+        };
+        let player = match VideoPlayer::attach_to_hwnd(&mpv_lib, win.hwnd_isize(), cfg) {
+            Ok(p) => p,
+            Err(err) => {
+                println!("  FAIL attach_to_hwnd: {err}\n");
+                continue;
+            }
+        };
+        if let Err(err) = player.load_file(&media_path) {
+            println!("  FAIL load_file: {err}\n");
+            drop(player);
+            continue;
+        }
+
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(seconds) {
+            let _ = player.drain_events();
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        let st = player.query_stats();
+        println!(
+            "  vo={:?} hwdec={:?} size={:?}x{:?} fps={:?} dropped={:?}\n",
+            st.active_vo,
+            st.active_hwdec,
+            st.video_width,
+            st.video_height,
+            st.estimated_fps,
+            st.dropped_frames
+        );
+
+        drop(player);
+        drop(win);
+    }
+
+    Ok(())
+}
+
+fn cmd_probe_audio(args: &[String]) -> Result<(), String> {
+    let seconds = parse_u64_flag(args, "--seconds", 2).clamp(1, 30);
+    let mut cap = frame_audio::WasapiLoopbackCapture::start();
+    let start = Instant::now();
+    let mut max_peak = 0.0f32;
+    let mut ticks = 0u32;
+    println!("Probing Windows WASAPI loopback audio for {seconds}s...");
+    while start.elapsed() < Duration::from_secs(seconds) {
+        thread::sleep(Duration::from_millis(200));
+        let snap = cap.snapshot();
+        max_peak = max_peak.max(snap.peak);
+        let (l16, r16) = snap.downsample_16();
+        let l_avg: f32 = l16.iter().sum::<f32>() / 16.0;
+        let r_avg: f32 = r16.iter().sum::<f32>() / 16.0;
+        ticks += 1;
+        println!(
+            "  [{:2}] peak={:.4}  L_avg={:.4}  R_avg={:.4}  silent={}",
+            ticks,
+            snap.peak,
+            l_avg,
+            r_avg,
+            snap.is_silent()
+        );
+    }
+    cap.stop();
+    println!("WASAPI probe complete: ticks={ticks}, max_peak={max_peak:.4}");
+    Ok(())
+}
+
+fn print_help() {
+    eprintln!(
+        "Usage: frame-tools <command> [options]\n\n\
+         Commands:\n  \
+           probe-desktop               Inspect monitors & Progman/WorkerW hierarchy\n  \
+           test-gdi-embed [--seconds N] Embed solid GDI window(s) behind icons for N seconds\n  \
+           bench-wgpu-24h2             Benchmark DX12/DirectComposition/Vulkan swapchains on 24H2 harness\n  \
+           run-color [options]         Run Phase 1 multi-monitor animated color wallpaper\n    \
+             --fps N                   Target frame rate (default: 30)\n    \
+             --seconds N               Auto-exit after N seconds (default: run until Ctrl-C)\n    \
+             --presentation visual|hwnd DX12 swapchain mode (default: visual)\n    \
+             --child-style dcomp|layered 24H2 child style (default: dcomp)\n    \
+             --pause-mode per-monitor|all Fullscreen pause scope (default: per-monitor)\n    \
+             --no-pause                Disable automatic pause detection\n    \
+             --synthetic               Use synthetic 24H2 host window (for sandboxed testing)\n  \
+           run-video <path> [options]  Run Phase 2 hardware-accelerated video wallpaper (file or WE folder)\n    \
+             --scale fill|fit|stretch|center Video scaling mode (default: fill)\n    \
+             --unmute                  Enable audio output (default: muted)\n    \
+             --volume 0..100           Audio volume (default: 50)\n    \
+             --speed 0.1..4.0          Playback rate (default: 1.0)\n    \
+             --backend <mode>          gpu-next-zero-copy|gpu-next-copy|gpu-d3d11|software\n    \
+             --adapter <name>          Pin mpv D3D11 adapter name (e.g. iGPU)\n    \
+             --mpv-dll <path>          Explicit path to LGPL libmpv-2.dll / mpv-2.dll\n    \
+             --child-style dcomp|layered 24H2 child style (default: dcomp)\n    \
+             --pause-mode per-monitor|all Fullscreen pause scope (default: per-monitor)\n    \
+             --seconds N               Auto-exit after N seconds\n    \
+             --synthetic               Use synthetic 24H2 host window\n  \
+           bench-video <path> [options] Benchmark libmpv D3D11 backends on 24H2 harness\n  \
+           pkg-extract <pkg> <out-dir> Extract all files from a .pkg archive safely\n  \
+           tex-to-png <in> <out-dir>   Convert .tex (file, folder, or .pkg) to PNG & audit formats\n  \
+           scene-dump <in>             Dump scene.json / materials / effects & unknown-field audit\n  \
+           shader-audit [we-assets]    Translate all local WE stock .vert/.frag shaders via naga\n  \
+           render-scene <in> --out <p> Render a scene wallpaper off-screen to PNG (Stage S2)\n    \
+             --size WxH                Output dimensions (default: 1920x1080)\n    \
+             --time SEC                Scene timestamp in seconds (default: 0.0)\n    \
+             --we-assets <path>        Override Steam WE assets directory\n  \
+           compare <ref> <cand> [opts] Compare two PNGs (PSNR, SSIM, p99 error, --diff-out)\n  \
+           run-scene <in> [options]    Run live multi-monitor scene wallpaper (Stage S2)\n    \
+             --fps N                   Target FPS (default: 30)\n    \
+             --seconds N               Auto-exit after N seconds\n    \
+             --we-assets <path>        Override Steam WE assets directory\n    \
+             --synthetic               Use synthetic 24H2 host window\n  \
+           run-web <path> [options]    Run Phase 3 WebView2 web wallpaper (WE folder or .html)\n    \
+             --fps N                   Target FPS reported via applyGeneralProperties (default: 60)\n    \
+             --devtools                Enable WebView2 DevTools\n    \
+             --child-style dcomp|layered 24H2 child style (default: layered)\n    \
+             --pause-mode per-monitor|all Fullscreen pause scope (default: per-monitor)\n    \
+             --seconds N               Auto-exit after N seconds\n    \
+             --synthetic               Use synthetic 24H2 host window\n  \
+           test-web-shim [--seconds N] Live WebView2 + WE JS API round-trip smoke test\n  \
+           list-library [options]      Discover Steam Workshop, WE default presets & custom wallpapers\n    \
+             --extra-dir <path>        Scan an additional local wallpaper folder\n    \
+             --type <kind>             Filter by scene|video|web|application\n  \
+           show-config [--config <p>]  Print persistent %APPDATA%\\frame-rust\\settings.json\n  \
+           run-app <path> [options]    Embed an Application wallpaper (.exe or WE folder) behind icons\n    \
+             --seconds N               Auto-exit after N seconds\n    \
+             --no-tray                 Disable system tray icon\n    \
+             --synthetic               Use synthetic 24H2 host window\n  \
+           run-wallpaper [query] [opt] Unified launcher by Workshop ID, title, path, or saved config\n    \
+             --save                    Save wallpaper, FPS, volume, and mute to settings.json\n    \
+             --fps N / --volume 0..100 / --mute / --no-tray"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_flag_parsing_works() {
+        let args = vec![
+            "--seconds".to_string(),
+            "5".to_string(),
+            "--presentation".to_string(),
+            "hwnd".to_string(),
+            "--synthetic".to_string(),
+        ];
+        assert_eq!(parse_u64_flag(&args, "--seconds", 2), 5);
+        assert_eq!(parse_opt_u64_flag(&args, "--seconds"), Some(5));
+        assert_eq!(parse_opt_u64_flag(&args, "--fps"), None);
+        assert_eq!(parse_str_flag(&args, "--presentation"), Some("hwnd"));
+        assert!(has_flag(&args, "--synthetic"));
+        assert!(!has_flag(&args, "--missing"));
+    }
+}

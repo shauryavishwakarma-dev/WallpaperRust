@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Wallpaper Rust
+GenericName=Live Wallpaper Engine
+Comment=Hardware-accelerated live wallpaper engine for Linux (Wayland / GNOME / X11)
+Exec=frame-ui
+Icon=frame-rust
+StartupWMClass=frame-rust
+Terminal=false
+Categories=Utility;Graphics;Settings;
+StartupNotify=false

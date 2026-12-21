@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/desktop-host",
+    "crates/pkg",
+    "crates/scene",
+    "crates/render",
+    "crates/script",
+    "crates/web",
+    "crates/video",
+    "crates/audio",
+    "crates/ui",
+    "crates/tools",
+    "xtask",
+]
+
+[workspace.package]
+version = "2.3.2"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.dev]
+# Keep debug info lightweight on Windows MSVC so `target/` stays ~1.5-2.5 GB instead of ballooning
+# to tens of gigabytes of PDBs and incremental caches.
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

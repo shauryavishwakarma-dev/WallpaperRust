@@ -1,0 +1,46 @@
+THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
+==============================================
+
+frame-rust is dual-licensed under the MIT License and the Apache License,
+Version 2.0 (see LICENSE-MIT and LICENSE-APACHE).
+
+Binary distributions of frame-rust (MSI installer and portable ZIP) also
+include the following dynamically loaded third-party component:
+
+------------------------------------------------------------------------------
+1. libmpv (`bin/libmpv-2.dll`) — GNU Lesser General Public License v2.1+
+------------------------------------------------------------------------------
+- License: GNU Lesser General Public License, Version 2.1 or (at your option)
+  any later version (LGPL-2.1-or-later), built with `-Dgpl=false` (LGPL-only
+  configuration of mpv and FFmpeg).
+- Upstream projects & source code:
+  * mpv: https://github.com/mpv-player/mpv
+  * FFmpeg (LGPL configuration): https://ffmpeg.org/
+  * Windows LGPL build scripts & exact source provenance:
+    https://github.com/zhongfly/mpv-winbuild (assets matching
+    `mpv-dev-lgpl-x86_64-*.7z`)
+- Dynamic linking & user replacement (LGPL-2.1 Section 4 / 6):
+  frame-rust loads `bin/libmpv-2.dll` dynamically at runtime via `LoadLibrary`
+  (`libloading`) using the standard `libmpv` C ABI v2 (`client.h`). You may
+  freely replace `bin/libmpv-2.dll` with your own compatible LGPL build of
+  `libmpv-2.dll`, or point `FRAME_MPV_DLL` to a custom path, or delete it
+  entirely (frame-rust will automatically fall back to its built-in WebView2
+  media player).
+- Full LGPL-2.1 license text:
+  https://www.gnu.org/licenses/old-licenses/lgpl-2.1.en.html
+
+------------------------------------------------------------------------------
+2. Symphonia (statically linked audio decoder crates) — MPL-2.0
+------------------------------------------------------------------------------
+- License: Mozilla Public License 2.0 (MPL-2.0)
+- Source: https://github.com/pdeljanov/Symphonia
+- Used unmodified via Cargo for pure-Rust scene ambient audio decoding
+  (MP3/Vorbis/WAV/FLAC).
+
+------------------------------------------------------------------------------
+3. Other Rust Crate Dependencies
+------------------------------------------------------------------------------
+All other statically linked dependencies (`wgpu`, `naga`, `windows`, `wry`,
+`rquickjs`, `fontdue`, `rodio`, `lz4_flex`, `image`, `serde`, `serde_json`,
+`libloading`, etc.) are distributed under permissive licenses (MIT,
+Apache-2.0, ISC, Zlib, or BSD).

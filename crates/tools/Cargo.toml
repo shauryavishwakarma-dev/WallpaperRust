@@ -1,0 +1,19 @@
+[package]
+name = "frame-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ctrlc = "3.5.4"
+frame-audio = { path = "../audio" }
+frame-desktop-host = { path = "../desktop-host" }
+frame-pkg = { path = "../pkg" }
+frame-render = { path = "../render" }
+frame-scene = { path = "../scene" }
+frame-video = { path = "../video" }
+frame-web = { path = "../web" }

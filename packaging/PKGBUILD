@@ -1,0 +1,35 @@
+# Maintainer: frame-rust contributors
+pkgname=frame-rust
+pkgver=2.3.2
+pkgrel=1
+pkgdesc="Hardware-accelerated live wallpaper engine for Linux (Wayland / GNOME / X11)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/shauryavishwakarma-dev/EngineRust"
+license=('MIT' 'Apache-2.0')
+depends=('gtk3' 'webkit2gtk-4.1' 'vulkan-icd-loader')
+optdepends=(
+  'mpv: hardware-accelerated video wallpapers (VA-API / NVDEC)'
+  'pipewire-pulse: audio-reactive loopback FFT spectrum'
+  'playerctl: MPRIS media metadata integration'
+)
+makedepends=('cargo' 'pkgconf')
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export CARGO_TARGET_DIR=target
+  cargo build --release --locked -p frame-ui -p frame-tools
+}
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  install -Dm755 target/release/frame-ui "${pkgdir}/usr/bin/frame-ui"
+  install -Dm755 target/release/frame-tools "${pkgdir}/usr/bin/frame-tools"
+  install -Dm644 packaging/frame-rust.desktop "${pkgdir}/usr/share/applications/frame-rust.desktop"
+  install -Dm644 crates/ui/assets/logo.png "${pkgdir}/usr/share/icons/hicolor/256x256/apps/frame-rust.png"
+  install -Dm644 extensions/gnome-shell/metadata.json "${pkgdir}/usr/share/gnome-shell/extensions/frame-rust@aliumutidiz.github.io/metadata.json"
+  install -Dm644 extensions/gnome-shell/extension.js "${pkgdir}/usr/share/gnome-shell/extensions/frame-rust@aliumutidiz.github.io/extension.js"
+  install -Dm644 LICENSE-MIT "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-MIT"
+  install -Dm644 LICENSE-APACHE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-APACHE"
+}

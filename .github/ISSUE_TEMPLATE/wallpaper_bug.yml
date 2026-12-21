@@ -1,0 +1,51 @@
+name: Wallpaper Bug / Visual Issue
+description: Report a visual difference, black screen, frozen animation, or shader issue on a wallpaper
+title: "[Wallpaper] "
+labels: ["bug"]
+body:
+  - type: input
+    id: wallpaper
+    attributes:
+      label: Wallpaper name or Steam Workshop ID
+      description: Workshop ID (from the URL or folder name), preset name, or local file name.
+      placeholder: e.g. 3085606089 or my_live2d_model.zip
+    validations:
+      required: true
+
+  - type: dropdown
+    id: wallpaper_type
+    attributes:
+      label: Wallpaper type
+      options:
+        - Scene (2D)
+        - Scene (3D)
+        - Live2D
+        - Video / Image / GIF
+        - Web (HTML/JS)
+        - Application
+        - Not sure
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: frame-rust version
+      placeholder: e.g. v2.3.1
+    validations:
+      required: true
+
+  - type: input
+    id: system
+    attributes:
+      label: Windows version & GPU
+      description: Helpful for DX12/shader or multi-monitor issues.
+      placeholder: e.g. Windows 11 24H2, RX 7800 XT / RTX 4060, 2 monitors
+
+  - type: textarea
+    id: details
+    attributes:
+      label: What looks wrong?
+      description: Describe what happens vs what you expected. You can paste screenshots or short clips directly here.
+    validations:
+      required: true

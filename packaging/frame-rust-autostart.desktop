@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Wallpaper Rust
+Comment=Restore Wallpaper Rust live wallpaper on login
+Exec=frame-ui --minimized
+Icon=frame-rust
+Terminal=false
+X-GNOME-Autostart-enabled=true

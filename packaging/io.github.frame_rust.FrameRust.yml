@@ -1,0 +1,41 @@
+id: io.github.frame_rust.FrameRust
+runtime: org.gnome.Platform
+runtime-version: '47'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: frame-ui
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --device=dri
+  - --talk-name=org.freedesktop.portal.Desktop
+  - --talk-name=org.freedesktop.portal.Settings
+  - --talk-name=org.freedesktop.portal.GlobalShortcuts
+  - --talk-name=org.freedesktop.UPower
+  - --talk-name=org.freedesktop.login1
+  - --talk-name=org.mpris.MediaPlayer2.*
+  - --talk-name=io.github.frame_rust.GnomeBridge
+  - --filesystem=xdg-config/frame-rust:create
+  - --filesystem=xdg-data/frame-rust:create
+  - --filesystem=xdg-cache/frame-rust:create
+  - --filesystem=home/.steam:ro
+  - --filesystem=home/.local/share/Steam:ro
+  - --filesystem=home/.var/app/com.valvesoftware.Steam:ro
+modules:
+  - name: frame-rust
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+    build-commands:
+      - cargo build --release --offline -p frame-ui -p frame-tools
+      - install -Dm755 target/release/frame-ui /app/bin/frame-ui
+      - install -Dm755 target/release/frame-tools /app/bin/frame-tools
+      - install -Dm644 packaging/frame-rust.desktop /app/share/applications/io.github.frame_rust.FrameRust.desktop
+      - install -Dm644 crates/ui/assets/logo.png /app/share/icons/hicolor/256x256/apps/io.github.frame_rust.FrameRust.png
+    sources:
+      - type: dir
+        path: ..

@@ -1,0 +1,2760 @@
+//! Clean-room Wallpaper Engine particle simulator and instanced `wgpu` renderer (Stage S4).
+//!
+//! Supports `sphererandom`/`boxrandom` emitters, standard initializers (`lifetimerandom`,
+//! `sizerandom`, `alpharandom`, `colorrandom`, `velocityrandom`, `turbulentvelocityrandom`,
+//! `rotationrandom`, `angularvelocityrandom`), operators (`movement`, `angularmovement`,
+//! `alphafade`, `sizechange`, `colorchange`, `oscillate*`, `turbulence`, `vortex`),
+//! `sprite` & `spritetrail` renderers, and `.tex` `TEXS` spritesheet frame animation.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::f32::consts::TAU;
+use std::mem::size_of;
+use std::sync::Arc;
+
+use frame_pkg::{TexFile, TexSpriteFrame};
+use frame_scene::{
+    MaterialDefinition, ParticleDefinition, ParticleEntry, ParticleInstanceOverride, parse_vec3_str,
+};
+use serde_json::Value;
+
+use crate::assets::SceneAssetSource;
+use crate::context::GpuContext;
+use crate::texture::GpuTexture;
+use crate::we_shader::{ReflectedUniform, translate_we_shader_pair};
+
+/// Instanced WGSL shader rendering rotated `sprite` billboards and velocity-stretched `spritetrail` quads.
+const PARTICLE_WGSL: &str = r#"
+struct ParticleUniforms {
+    mvp: mat4x4<f32>,
+    tint: vec4<f32>,   // rgb = layer color * brightness, a = layer alpha
+    params: vec4<f32>, // x = channel_mode (0=RGBA, 1=R8 alpha, 2=RG88 luma+alpha)
+};
+
+@group(0) @binding(0) var<uniform> u: ParticleUniforms;
+@group(0) @binding(1) var p_tex: texture_2d<f32>;
+@group(0) @binding(2) var p_smp: sampler;
+
+struct InstIn {
+    @location(0) pos_rot: vec4<f32>,      // xyz = local pos, w = unused/flags
+    @location(1) axis_size: vec4<f32>,    // xy = unit right/up basis (cos, sin), z = width, w = height
+    @location(2) color_rgba: vec4<f32>,   // rgba
+    @location(3) uv_rect: vec4<f32>,      // u0, v0, u1, v1
+};
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-0.5,  0.5),
+        vec2<f32>(-0.5, -0.5),
+        vec2<f32>( 0.5, -0.5),
+        vec2<f32>(-0.5,  0.5),
+        vec2<f32>( 0.5, -0.5),
+        vec2<f32>( 0.5,  0.5),
+    );
+    var uvs = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+    );
+
+    let c = corners[vid];
+    let dir = inst.axis_size.xy; // unit "up" direction along trail or rotated sprite axis
+    let right = vec2<f32>(dir.y, -dir.x);
+    let offset_2d = right * (c.x * inst.axis_size.z) + dir * (c.y * inst.axis_size.w);
+    let local_pos = vec3<f32>(
+        inst.pos_rot.x + offset_2d.x,
+        inst.pos_rot.y + offset_2d.y,
+        inst.pos_rot.z,
+    );
+
+    var out: VsOut;
+    out.pos = u.mvp * vec4<f32>(local_pos, 1.0);
+    let uv01 = uvs[vid];
+    out.uv = vec2<f32>(
+        mix(inst.uv_rect.x, inst.uv_rect.z, uv01.x),
+        mix(inst.uv_rect.y, inst.uv_rect.w, uv01.y),
+    );
+    out.color = inst.color_rgba * u.tint;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let raw = textureSample(p_tex, p_smp, in.uv);
+    var tex_c = raw;
+    if (u.params.x > 1.5) {
+        // RG88: luminance in R, alpha in G
+        tex_c = vec4<f32>(raw.r, raw.r, raw.r, raw.g);
+    } else if (u.params.x > 0.5) {
+        // R8: white RGB with alpha in R
+        tex_c = vec4<f32>(1.0, 1.0, 1.0, raw.r);
+    }
+    return tex_c * in.color;
+}
+"#;
+
+/// Instanced WGSL shader for `REFRACT=1` screen-space refractive particles (e.g. glass raindrops,
+/// heat haze, water ripples), matching Wallpaper Engine's `genericparticle.frag` (`DecompressNormalWithMask`
+/// + `ComputeScreenRefractionTangents` + `_rt_FullFrameBuffer` background sampling).
+const PARTICLE_REFRACT_WGSL: &str = r#"
+struct ParticleUniforms {
+    mvp: mat4x4<f32>,
+    tint: vec4<f32>,   // rgb = layer color * brightness, a = layer alpha
+    params: vec4<f32>, // x = channel_mode, y = normal_mode (0=none, 1=RG88, 2=WX_swizzled), z = refract_amount, w = overbright
+};
+
+@group(0) @binding(0) var<uniform> u: ParticleUniforms;
+@group(0) @binding(1) var p_tex: texture_2d<f32>;
+@group(0) @binding(2) var p_smp: sampler;
+@group(0) @binding(3) var n_tex: texture_2d<f32>;
+@group(0) @binding(4) var n_smp: sampler;
+@group(0) @binding(5) var bg_tex: texture_2d<f32>;
+@group(0) @binding(6) var bg_smp: sampler;
+
+struct InstIn {
+    @location(0) pos_rot: vec4<f32>,
+    @location(1) axis_size: vec4<f32>,
+    @location(2) color_rgba: vec4<f32>,
+    @location(3) uv_rect: vec4<f32>,
+};
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) clip_pos: vec4<f32>,
+    @location(3) tangents: vec4<f32>, // xy = right axis, zw = up axis
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-0.5,  0.5),
+        vec2<f32>(-0.5, -0.5),
+        vec2<f32>( 0.5, -0.5),
+        vec2<f32>(-0.5,  0.5),
+        vec2<f32>( 0.5, -0.5),
+        vec2<f32>( 0.5,  0.5),
+    );
+    var uvs = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+    );
+
+    let c = corners[vid];
+    let dir = inst.axis_size.xy;
+    let right = vec2<f32>(dir.y, -dir.x);
+    let offset_2d = right * (c.x * inst.axis_size.z) + dir * (c.y * inst.axis_size.w);
+    let local_pos = vec3<f32>(
+        inst.pos_rot.x + offset_2d.x,
+        inst.pos_rot.y + offset_2d.y,
+        inst.pos_rot.z,
+    );
+
+    let clip = u.mvp * vec4<f32>(local_pos, 1.0);
+    var out: VsOut;
+    out.pos = clip;
+    out.clip_pos = clip;
+    let uv01 = uvs[vid];
+    out.uv = vec2<f32>(
+        mix(inst.uv_rect.x, inst.uv_rect.z, uv01.x),
+        mix(inst.uv_rect.y, inst.uv_rect.w, uv01.y),
+    );
+    out.color = inst.color_rgba * u.tint;
+    out.tangents = vec4<f32>(right.x, right.y, dir.x, dir.y);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let raw = textureSample(p_tex, p_smp, in.uv);
+    var tex_c = raw;
+    if (u.params.x > 1.5) {
+        tex_c = vec4<f32>(raw.r, raw.r, raw.r, raw.g);
+    } else if (u.params.x > 0.5) {
+        tex_c = vec4<f32>(1.0, 1.0, 1.0, raw.r);
+    }
+    var color = tex_c * in.color;
+
+    var offset = vec2<f32>(0.0, 0.0);
+    if (u.params.y > 0.5) {
+        let n_raw = textureSample(n_tex, n_smp, in.uv);
+        var nxy: vec2<f32>;
+        var mask: f32 = 1.0;
+        if (u.params.y > 1.5) {
+            // WE `DecompressNormalWithMask` for RGBA8/DXT5 normal maps: X in `.a`, Y in `.g`, mask in `.r`.
+            nxy = vec2<f32>(n_raw.a, n_raw.g) * 2.0 - vec2<f32>(1.0, 1.0);
+            mask = n_raw.r;
+        } else {
+            // RG88 normal map: XY in `.rg`.
+            nxy = n_raw.rg * 2.0 - vec2<f32>(1.0, 1.0);
+        }
+        let off_dir = in.tangents.xy * nxy.x + in.tangents.zw * nxy.y;
+        offset = vec2<f32>(off_dir.x, -off_dir.y) * (u.params.z * mask * color.a);
+    }
+
+    let inv_w = 1.0 / max(abs(in.clip_pos.w), 1e-4);
+    let ndc = in.clip_pos.xy * inv_w;
+    let screen_uv = clamp(
+        vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) + offset,
+        vec2<f32>(0.001, 0.001),
+        vec2<f32>(0.999, 0.999),
+    );
+    let bg = textureSample(bg_tex, bg_smp, screen_uv).rgb;
+    return vec4<f32>(color.rgb * bg * u.params.w, color.a);
+}
+"#;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct ParticleUniforms {
+    mvp: [f32; 16],
+    tint: [f32; 4],
+    params: [f32; 4],
+}
+
+impl ParticleUniforms {
+    fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `ParticleUniforms` is `#[repr(C)]` containing strictly `f32` arrays with no padding.
+        unsafe {
+            std::slice::from_raw_parts(std::ptr::from_ref(self).cast::<u8>(), size_of::<Self>())
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct ParticleInstance {
+    pos_rot: [f32; 4],
+    axis_size: [f32; 4],
+    color_rgba: [f32; 4],
+    uv_rect: [f32; 4],
+}
+
+impl ParticleInstance {
+    const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: size_of::<Self>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &[
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 16,
+                shader_location: 1,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 32,
+                shader_location: 2,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 48,
+                shader_location: 3,
+            },
+        ],
+    };
+
+    fn slice_as_bytes(items: &[Self]) -> &[u8] {
+        // SAFETY: `ParticleInstance` is `#[repr(C)]` containing strictly `[f32; 4]` arrays.
+        unsafe {
+            std::slice::from_raw_parts(items.as_ptr().cast::<u8>(), std::mem::size_of_val(items))
+        }
+    }
+}
+
+/// Frame view/transform context passed to [`ParticleLayer::update_and_upload`].
+#[derive(Debug, Clone, Copy)]
+pub struct ParticleFrameContext {
+    /// Column-major model-view-projection matrix.
+    pub mvp: [f32; 16],
+    /// Column-major world model matrix.
+    pub model: [f32; 16],
+    /// Column-major view-projection matrix.
+    pub vp: [f32; 16],
+    /// Active camera eye position in world space.
+    pub eye_position: [f32; 3],
+    /// Camera right axis in world space.
+    pub view_right: [f32; 3],
+    /// Camera up axis in world space.
+    pub view_up: [f32; 3],
+    /// Camera forward axis in world space.
+    pub view_forward: [f32; 3],
+    /// Cursor position in scene world space (for cursor-locked particle control points).
+    pub cursor_world: [f32; 3],
+}
+
+/// Per-corner vertex for custom translated WE particle shaders (`shaders/particle.{vert,frag}` etc.).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct ParticleCustomVertex {
+    position: [f32; 3], // @location(0) a_Position
+    tc4: [f32; 4],      // @location(5) a_TexCoordVec4 = [u, v, rot_z, size]
+    color: [f32; 4],    // @location(7) a_Color
+    tc2: [f32; 2],      // @location(8) a_TexCoordC2 = [rot_x, rot_y]
+    tc4_c1: [f32; 4],   // @location(9) a_TexCoordVec4C1 = [vx, vy, vz, age_frac]
+}
+
+impl ParticleCustomVertex {
+    const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: size_of::<Self>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 12,
+                shader_location: 5,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 28,
+                shader_location: 7,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 44,
+                shader_location: 8,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 52,
+                shader_location: 9,
+            },
+        ],
+    };
+
+    fn slice_as_bytes(items: &[Self]) -> &[u8] {
+        // SAFETY: `ParticleCustomVertex` is `#[repr(C)]` containing strictly `f32` arrays with no padding.
+        unsafe {
+            std::slice::from_raw_parts(items.as_ptr().cast::<u8>(), std::mem::size_of_val(items))
+        }
+    }
+}
+
+struct ParticleCustomShader {
+    pipeline: Arc<wgpu::RenderPipeline>,
+    vs_bgl: Arc<wgpu::BindGroupLayout>,
+    fs_bgl: Arc<wgpu::BindGroupLayout>,
+    vs_uniforms: Arc<Vec<ReflectedUniform>>,
+    vs_ubo_size: u32,
+    fs_uniforms: Arc<Vec<ReflectedUniform>>,
+    fs_ubo_size: u32,
+    fs_samplers: Arc<Vec<(u32, u32, u32)>>,
+    constants: Arc<BTreeMap<String, Value>>,
+    textures: Arc<Vec<Arc<GpuTexture>>>,
+    vs_ubo: Option<wgpu::Buffer>,
+    fs_ubo: Option<wgpu::Buffer>,
+    vs_bind_group: wgpu::BindGroup,
+    fs_bind_group: wgpu::BindGroup,
+    vertex_buffer: wgpu::Buffer,
+}
+
+impl ParticleCustomShader {
+    #[allow(clippy::too_many_arguments)]
+    fn try_compile(
+        gpu: &GpuContext,
+        assets: &SceneAssetSource,
+        name: &str,
+        mat_pass: &frame_scene::MaterialPass,
+        user_props: &BTreeMap<String, Value>,
+        primary_tex: &Arc<GpuTexture>,
+        fallback_white: &Arc<GpuTexture>,
+        has_spritesheet: bool,
+        is_trail: bool,
+        max_count: usize,
+        target_format: wgpu::TextureFormat,
+        blend: wgpu::BlendState,
+        depth_stencil: Option<wgpu::DepthStencilState>,
+    ) -> Option<Self> {
+        let shader_name = mat_pass.shader.as_deref()?;
+        let is_stock_particle = shader_name.eq_ignore_ascii_case("particle")
+            || shader_name.eq_ignore_ascii_case("genericparticle");
+        if is_stock_particle && !assets.has_project_shader(shader_name) {
+            return None;
+        }
+        let (vert_src, frag_src) = assets.read_shader_pair(shader_name)?;
+
+        let mut combos: BTreeMap<String, i64> = BTreeMap::new();
+        combos.insert("HLSL_GS40_DISABLED".to_string(), 0);
+        combos.insert("GS_ENABLED".to_string(), 0);
+        combos.insert("THICKFORMAT".to_string(), i64::from(is_trail));
+        combos.insert("TRAILRENDERER".to_string(), i64::from(is_trail));
+        combos.insert("SPRITESHEET".to_string(), i64::from(has_spritesheet));
+        for (k, v) in &mat_pass.combos {
+            let iv = match v {
+                Value::Number(n) => n.as_i64().unwrap_or(0),
+                Value::Bool(b) => i64::from(*b),
+                Value::String(s) => s.trim().parse::<i64>().unwrap_or(0),
+                _ => 0,
+            };
+            combos.insert(k.clone(), iv);
+        }
+
+        let (vs_meta, fs_meta) = translate_we_shader_pair(&vert_src, &frag_src, &combos, |inc| {
+            assets.read_shader_include(inc)
+        })
+        .ok()?;
+        if !fs_meta
+            .varying_locations
+            .keys()
+            .all(|k| vs_meta.varying_locations.contains_key(k))
+        {
+            return None;
+        }
+
+        // Resolve additional textures beyond slot 0 if declared.
+        let mut textures: Vec<Arc<GpuTexture>> = vec![Arc::clone(primary_tex)];
+        for extra in mat_pass.textures.iter().skip(1) {
+            let tex = extra
+                .as_deref()
+                .and_then(|tref| assets.read_texture_bytes(tref))
+                .and_then(|(resolved, bytes)| {
+                    let tf = TexFile::from_bytes(&bytes).ok()?;
+                    Some(Arc::new(
+                        GpuTexture::from_tex_file(gpu, &tf, &resolved).ok()?,
+                    ))
+                })
+                .unwrap_or_else(|| Arc::clone(fallback_white));
+            textures.push(tex);
+        }
+
+        // Merge material `constantshadervalues` + resolved `usershadervalues`.
+        let mut constants = mat_pass.constantshadervalues.clone();
+        for (prop_key, mat_key) in &mat_pass.usershadervalues {
+            if let Some(val) = user_props.get(prop_key) {
+                constants.insert(mat_key.clone(), val.clone());
+            }
+        }
+
+        let device = gpu.device();
+        let vs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(&format!("we-particle-custom-vs-{name}")),
+            source: wgpu::ShaderSource::Wgsl(vs_meta.wgsl.into()),
+        });
+        let fs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(&format!("we-particle-custom-fs-{name}")),
+            source: wgpu::ShaderSource::Wgsl(fs_meta.wgsl.into()),
+        });
+
+        let mut vs_entries = Vec::new();
+        if vs_meta.uniform_buffer_size > 0 {
+            vs_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            });
+        }
+        let vs_bgl = Arc::new(
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(&format!("we-particle-custom-vs-bgl-{name}")),
+                entries: &vs_entries,
+            }),
+        );
+
+        let mut fs_entries = Vec::new();
+        if fs_meta.uniform_buffer_size > 0 {
+            fs_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            });
+        }
+        let mut fs_samplers: Vec<(u32, u32, u32)> = Vec::new();
+        for s in &fs_meta.samplers {
+            let slot = s
+                .name
+                .strip_prefix("g_Texture")
+                .and_then(|rest| rest.parse::<u32>().ok())
+                .unwrap_or(0);
+            fs_samplers.push((s.texture_binding, s.sampler_binding, slot));
+            fs_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: s.texture_binding,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            });
+            fs_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: s.sampler_binding,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            });
+        }
+        let fs_bgl = Arc::new(
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(&format!("we-particle-custom-fs-bgl-{name}")),
+                entries: &fs_entries,
+            }),
+        );
+
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(&format!("we-particle-custom-pl-{name}")),
+            bind_group_layouts: &[Some(vs_bgl.as_ref()), Some(fs_bgl.as_ref())],
+            immediate_size: 0,
+        });
+
+        let pipeline = Arc::new(
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(&format!("we-particle-custom-rp-{name}")),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &vs_module,
+                    entry_point: Some("main"),
+                    buffers: &[Some(ParticleCustomVertex::LAYOUT)],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &fs_module,
+                    entry_point: Some("main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend: Some(blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: depth_stencil.clone(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            }),
+        );
+
+        let vs_uniforms = Arc::new(vs_meta.uniforms);
+        let vs_ubo_size = vs_meta.uniform_buffer_size;
+        let fs_uniforms = Arc::new(fs_meta.uniforms);
+        let fs_ubo_size = fs_meta.uniform_buffer_size;
+        let fs_samplers = Arc::new(fs_samplers);
+        let constants = Arc::new(constants);
+        let textures = Arc::new(textures);
+
+        Some(Self::create_instance_buffers(
+            gpu,
+            name,
+            pipeline,
+            vs_bgl,
+            fs_bgl,
+            vs_uniforms,
+            vs_ubo_size,
+            fs_uniforms,
+            fs_ubo_size,
+            fs_samplers,
+            constants,
+            textures,
+            max_count.max(1),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_instance_buffers(
+        gpu: &GpuContext,
+        name: &str,
+        pipeline: Arc<wgpu::RenderPipeline>,
+        vs_bgl: Arc<wgpu::BindGroupLayout>,
+        fs_bgl: Arc<wgpu::BindGroupLayout>,
+        vs_uniforms: Arc<Vec<ReflectedUniform>>,
+        vs_ubo_size: u32,
+        fs_uniforms: Arc<Vec<ReflectedUniform>>,
+        fs_ubo_size: u32,
+        fs_samplers: Arc<Vec<(u32, u32, u32)>>,
+        constants: Arc<BTreeMap<String, Value>>,
+        textures: Arc<Vec<Arc<GpuTexture>>>,
+        max_count: usize,
+    ) -> Self {
+        let device = gpu.device();
+        let vs_ubo = (vs_ubo_size > 0).then(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("particle-custom-vs-ubo-{name}")),
+                size: u64::from(vs_ubo_size.max(16)),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let fs_ubo = (fs_ubo_size > 0).then(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("particle-custom-fs-ubo-{name}")),
+                size: u64::from(fs_ubo_size.max(16)),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+
+        let mut vs_bg_entries = Vec::new();
+        if let Some(ref buf) = vs_ubo {
+            vs_bg_entries.push(wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buf.as_entire_binding(),
+            });
+        }
+        let vs_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&format!("particle-custom-vs-bg-{name}")),
+            layout: vs_bgl.as_ref(),
+            entries: &vs_bg_entries,
+        });
+
+        let mut fs_bg_entries = Vec::new();
+        if let Some(ref buf) = fs_ubo {
+            fs_bg_entries.push(wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buf.as_entire_binding(),
+            });
+        }
+        for &(tex_binding, smp_binding, slot) in fs_samplers.iter() {
+            let tex = textures.get(slot as usize).unwrap_or(&textures[0]);
+            fs_bg_entries.push(wgpu::BindGroupEntry {
+                binding: tex_binding,
+                resource: wgpu::BindingResource::TextureView(&tex.view),
+            });
+            fs_bg_entries.push(wgpu::BindGroupEntry {
+                binding: smp_binding,
+                resource: wgpu::BindingResource::Sampler(&tex.sampler),
+            });
+        }
+        let fs_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&format!("particle-custom-fs-bg-{name}")),
+            layout: fs_bgl.as_ref(),
+            entries: &fs_bg_entries,
+        });
+
+        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("particle-custom-vb-{name}")),
+            size: (max_count * 6 * size_of::<ParticleCustomVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        Self {
+            pipeline,
+            vs_bgl,
+            fs_bgl,
+            vs_uniforms,
+            vs_ubo_size,
+            fs_uniforms,
+            fs_ubo_size,
+            fs_samplers,
+            constants,
+            textures,
+            vs_ubo,
+            fs_ubo,
+            vs_bind_group,
+            fs_bind_group,
+            vertex_buffer,
+        }
+    }
+
+    fn clone_for_spawn(&self, gpu: &GpuContext, name: &str, max_count: usize) -> Self {
+        Self::create_instance_buffers(
+            gpu,
+            name,
+            Arc::clone(&self.pipeline),
+            Arc::clone(&self.vs_bgl),
+            Arc::clone(&self.fs_bgl),
+            Arc::clone(&self.vs_uniforms),
+            self.vs_ubo_size,
+            Arc::clone(&self.fs_uniforms),
+            self.fs_ubo_size,
+            Arc::clone(&self.fs_samplers),
+            Arc::clone(&self.constants),
+            Arc::clone(&self.textures),
+            max_count.max(1),
+        )
+    }
+
+    fn pack_ubo(
+        &self,
+        is_vs: bool,
+        frame: &ParticleFrameContext,
+        time_sec: f32,
+        tex_aspect: f32,
+        renderer_kind: RendererKind,
+        buf: &mut Vec<u8>,
+    ) {
+        let (uniforms, total_size) = if is_vs {
+            (self.vs_uniforms.as_slice(), self.vs_ubo_size)
+        } else {
+            (self.fs_uniforms.as_slice(), self.fs_ubo_size)
+        };
+        let textures = &self.textures;
+        let constants = &self.constants;
+        let len = (total_size as usize).max(16);
+        buf.clear();
+        buf.resize(len, 0);
+        let write_f32s = |dst: &mut [u8], off: usize, vals: &[f32]| {
+            let byte_len = vals.len() * 4;
+            if off + byte_len <= dst.len() {
+                for (i, &v) in vals.iter().enumerate() {
+                    dst[off + i * 4..off + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+        };
+        let identity: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        for u in uniforms {
+            let off = u.offset as usize;
+            if off >= buf.len() {
+                continue;
+            }
+            match u.name.as_str() {
+                "g_ModelViewProjectionMatrix" => write_f32s(buf, off, &frame.mvp),
+                "g_ModelMatrix" => write_f32s(buf, off, &frame.model),
+                "g_ModelMatrixInverse" => write_f32s(buf, off, &identity),
+                "g_ViewProjectionMatrix" => write_f32s(buf, off, &frame.vp),
+                "g_EyePosition" => write_f32s(buf, off, &frame.eye_position),
+                "g_OrientationRight" | "g_ViewRight" => write_f32s(buf, off, &frame.view_right),
+                "g_OrientationUp" | "g_ViewUp" => write_f32s(buf, off, &frame.view_up),
+                "g_OrientationForward" | "g_ViewForward" => {
+                    write_f32s(buf, off, &frame.view_forward)
+                }
+                "g_Time" => write_f32s(buf, off, &[time_sec]),
+                "g_RenderVar0" => {
+                    let v = match renderer_kind {
+                        RendererKind::SpriteTrail {
+                            length,
+                            min_length,
+                            max_length,
+                        }
+                        | RendererKind::RopeTrail {
+                            length,
+                            min_length,
+                            max_length,
+                        } => [length, max_length, min_length, 0.0],
+                        RendererKind::Sprite => [0.0, 1.0, 0.0, 0.0],
+                    };
+                    write_f32s(buf, off, &v);
+                }
+                "g_RenderVar1" => write_f32s(buf, off, &[1.0, 1.0, 1.0, tex_aspect]),
+                name if name.starts_with("g_Texture") && name.ends_with("Resolution") => {
+                    let slot = name
+                        .trim_start_matches("g_Texture")
+                        .trim_end_matches("Resolution")
+                        .parse::<usize>()
+                        .unwrap_or(0);
+                    let res = textures
+                        .get(slot)
+                        .map_or([1.0, 1.0, 1.0, 1.0], |t| t.we_resolution_vec4());
+                    write_f32s(buf, off, &res);
+                }
+                _ => {
+                    let resolved = u
+                        .material_key
+                        .as_deref()
+                        .and_then(|mk| constants.get(mk))
+                        .or_else(|| constants.get(&u.name))
+                        .or_else(|| {
+                            u.name
+                                .strip_prefix("g_")
+                                .or_else(|| u.name.strip_prefix("u_"))
+                                .and_then(|s| {
+                                    let lc = s.to_ascii_lowercase();
+                                    constants
+                                        .iter()
+                                        .find(|(k, _)| k.to_ascii_lowercase() == lc)
+                                        .map(|(_, v)| v)
+                                })
+                        })
+                        .or(u.default_value.as_ref());
+                    if let Some(val) = resolved {
+                        match val {
+                            Value::Number(n) => {
+                                write_f32s(buf, off, &[n.as_f64().unwrap_or(0.0) as f32])
+                            }
+                            Value::Bool(b) => write_f32s(buf, off, &[if *b { 1.0 } else { 0.0 }]),
+                            Value::String(s) => {
+                                let nums: Vec<f32> = s
+                                    .split_whitespace()
+                                    .filter_map(|t| t.parse::<f32>().ok())
+                                    .collect();
+                                if !nums.is_empty() {
+                                    let max_f = (u.size as usize / 4).min(nums.len());
+                                    write_f32s(buf, off, &nums[..max_f]);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Fast deterministic xorshift64 PRNG for repeatable particle simulation.
+#[derive(Debug, Clone)]
+struct FastRng(u64);
+
+impl FastRng {
+    fn new(seed: u64) -> Self {
+        Self(seed.max(1) ^ 0x9E37_79B9_7F4A_7C15)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn f01(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32)
+    }
+
+    fn range(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * self.f01()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LiveParticle {
+    pos: [f32; 3],
+    vel: [f32; 3],
+    rot_z: f32,
+    ang_vel_z: f32,
+    base_size: f32,
+    size: f32,
+    base_alpha: f32,
+    alpha: f32,
+    base_color: [f32; 3],
+    color: [f32; 3],
+    age: f32,
+    lifetime: f32,
+    seed: f32,
+    frame_seed: usize,
+}
+
+#[derive(Debug, Clone)]
+enum EmitterKind {
+    SphereRandom {
+        origin: [f32; 3],
+        directions: [f32; 3],
+        dist_min: [f32; 3],
+        dist_max: [f32; 3],
+        rate: f32,
+        instantaneous: u32,
+    },
+    BoxRandom {
+        origin: [f32; 3],
+        directions: [f32; 3],
+        dist_min: [f32; 3],
+        dist_max: [f32; 3],
+        rate: f32,
+        instantaneous: u32,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RendererKind {
+    Sprite,
+    SpriteTrail {
+        length: f32,
+        min_length: f32,
+        max_length: f32,
+    },
+    /// Ribbon/rope trail (`ropetrail` / `rope`) where `length` is trail duration in seconds
+    /// (`world_length = speed * length`), NOT a multiplier on `half_size * tex_aspect`.
+    RopeTrail {
+        length: f32,
+        min_length: f32,
+        max_length: f32,
+    },
+}
+
+struct ParticleSimState {
+    particles: Vec<LiveParticle>,
+    emit_accum: Vec<f32>,
+    did_burst: bool,
+    sim_time: f32,
+    last_render_time: Option<f32>,
+    rng: FastRng,
+    scratch_instances: Vec<ParticleInstance>,
+    scratch_custom_verts: Vec<ParticleCustomVertex>,
+    scratch_ubo: Vec<u8>,
+    last_ubo: Option<[u8; std::mem::size_of::<ParticleUniforms>()]>,
+}
+
+struct ChildParticleLayer {
+    layer: ParticleLayer,
+    local_origin: [f32; 3],
+    local_scale: [f32; 3],
+    local_angles: [f32; 3],
+    last_count: Cell<u32>,
+}
+
+/// Prepared GPU + CPU particle system attached to a `SceneRenderer`.
+pub struct ParticleLayer {
+    /// Human-readable layer name.
+    pub name: String,
+    /// Object world origin `[x, y, z]`.
+    pub origin: [f32; 3],
+    /// Object scale `[sx, sy, sz]`.
+    pub scale: [f32; 3],
+    /// Object Euler angles `[rx, ry, rz]`.
+    pub angles: [f32; 3],
+    /// Accumulated parent transform (column-major 4×4).
+    pub parent_transform: [f32; 16],
+    /// Parallax depth factor `[px, py]`.
+    pub parallax_depth: [f32; 2],
+    /// Layer tint RGB.
+    pub color: [f32; 3],
+    /// Layer brightness multiplier.
+    pub brightness: f32,
+    /// Layer opacity multiplier.
+    pub alpha: f32,
+
+    max_count: usize,
+    count_mult: f32,
+    avg_lifetime: f32,
+    speed_mult: f32,
+    lifetime_mult: f32,
+    size_mult: f32,
+    alpha_mult: f32,
+    rate_mult: f32,
+    tex_aspect: f32,
+    perspective: bool,
+    camera_z: f32,
+    color_override: Option<[f32; 3]>,
+    /// Optional `USERCOLORBLEND` two-color palette `(color1, color2)` from `mat_pass.usershadervalues`.
+    user_color_blend: Option<([f32; 3], [f32; 3])>,
+    seq_multiplier: f32,
+    random_frame: bool,
+    emitters: Vec<EmitterKind>,
+    initializers: Vec<ParticleEntry>,
+    operators: Vec<ParticleEntry>,
+    /// Pre-parsed control points `(id, lock_to_pointer, offset)` so the per-particle inner loop
+    /// never re-parses `"x y z"` offset strings.
+    resolved_cps: Vec<(u32, bool, [f32; 3])>,
+    renderer_kind: RendererKind,
+    sprite_uv_frames: Vec<[f32; 4]>,
+    default_uv_rect: [f32; 4],
+    channel_mode: f32,
+    normal_mode: f32,
+    refract_amount: f32,
+    overbright: f32,
+    uses_refract: bool,
+
+    state: RefCell<ParticleSimState>,
+    bgl: Arc<wgpu::BindGroupLayout>,
+    pipeline: Arc<wgpu::RenderPipeline>,
+    uniform_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    instance_buffer: wgpu::Buffer,
+    texture: Arc<GpuTexture>,
+    normal_texture: Option<Arc<GpuTexture>>,
+    refract_bg_texture: Option<Arc<GpuTexture>>,
+    custom_shader: Option<ParticleCustomShader>,
+    last_self_count: Cell<u32>,
+    children: Vec<ChildParticleLayer>,
+}
+
+impl ParticleLayer {
+    /// Loads a `particles/*.json` preset (and its material/texture) and prepares its GPU resources.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load(
+        gpu: &GpuContext,
+        assets: &SceneAssetSource,
+        name: String,
+        particle_path: &str,
+        origin: [f32; 3],
+        scale: [f32; 3],
+        angles: [f32; 3],
+        parent_transform: [f32; 16],
+        parallax_depth: [f32; 2],
+        color: [f32; 3],
+        brightness: f32,
+        alpha: f32,
+        instance_override: Option<&Value>,
+        user_props: &BTreeMap<String, Value>,
+        ortho_height: f32,
+        perspective_fov_deg: f32,
+        target_format: wgpu::TextureFormat,
+        depth_stencil: Option<wgpu::DepthStencilState>,
+        fallback_white: &Arc<GpuTexture>,
+        fallback_particle: &Arc<GpuTexture>,
+        refract_bg_rt: Option<&Arc<GpuTexture>>,
+        density_scale: f32,
+        seed: u64,
+    ) -> Option<(Self, bool)> {
+        Self::load_with_depth(
+            gpu,
+            assets,
+            name,
+            particle_path,
+            origin,
+            scale,
+            angles,
+            parent_transform,
+            parallax_depth,
+            color,
+            brightness,
+            alpha,
+            instance_override,
+            None,
+            user_props,
+            ortho_height,
+            perspective_fov_deg,
+            target_format,
+            depth_stencil,
+            fallback_white,
+            fallback_particle,
+            refract_bg_rt,
+            density_scale,
+            seed,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_with_depth(
+        gpu: &GpuContext,
+        assets: &SceneAssetSource,
+        name: String,
+        particle_path: &str,
+        origin: [f32; 3],
+        scale: [f32; 3],
+        angles: [f32; 3],
+        parent_transform: [f32; 16],
+        parallax_depth: [f32; 2],
+        color: [f32; 3],
+        brightness: f32,
+        alpha: f32,
+        instance_override: Option<&Value>,
+        child_maxcount_cap: Option<u32>,
+        user_props: &BTreeMap<String, Value>,
+        ortho_height: f32,
+        perspective_fov_deg: f32,
+        target_format: wgpu::TextureFormat,
+        depth_stencil: Option<wgpu::DepthStencilState>,
+        fallback_white: &Arc<GpuTexture>,
+        fallback_particle: &Arc<GpuTexture>,
+        refract_bg_rt: Option<&Arc<GpuTexture>>,
+        density_scale: f32,
+        seed: u64,
+        depth: u8,
+    ) -> Option<(Self, bool)> {
+        if depth > 4 {
+            return None;
+        }
+        let json = assets.read_text(particle_path)?;
+        let def = ParticleDefinition::parse_str(&json).ok()?;
+        let mut ov = ParticleInstanceOverride::from_json(instance_override, user_props);
+        let raw_ov_count = ov.count;
+        let density = density_scale.clamp(0.25, 1.0);
+        ov.count *= density;
+        ov.rate *= density;
+
+        // Load material & texture (including optional TEXS spritesheet UV frames).
+        let mat_pass = def
+            .material
+            .as_deref()
+            .and_then(|p| assets.read_text(p))
+            .and_then(|txt| MaterialDefinition::parse_str(&txt).ok())
+            .and_then(|m| m.passes.into_iter().next())
+            .unwrap_or_default();
+
+        // Resolve `mat_pass.usershadervalues` (`{ "<user_prop_key>": "<shader_material_key>" }`).
+        let mut effective_color = color;
+        let mut user_c1: Option<[f32; 3]> = None;
+        let mut user_c2: Option<[f32; 3]> = None;
+        for (prop_key, mat_key) in &mat_pass.usershadervalues {
+            let Some(rgb) = user_props
+                .get(prop_key)
+                .and_then(Value::as_str)
+                .and_then(frame_scene::parse_vec3_str)
+            else {
+                continue;
+            };
+            match mat_key.to_ascii_lowercase().as_str() {
+                "tint" | "color" => {
+                    effective_color = [
+                        effective_color[0] * rgb[0],
+                        effective_color[1] * rgb[1],
+                        effective_color[2] * rgb[2],
+                    ];
+                }
+                "color1" => user_c1 = Some(rgb),
+                "color2" => user_c2 = Some(rgb),
+                _ => {}
+            }
+        }
+        let has_user_color_blend = mat_pass.combos.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("USERCOLORBLEND")
+                && matches!(v, Value::Number(n) if n.as_i64().unwrap_or(0) != 0)
+        });
+        let user_color_blend = if has_user_color_blend || (user_c1.is_some() && user_c2.is_some()) {
+            Some((user_c1.unwrap_or([1.0; 3]), user_c2.unwrap_or([1.0; 3])))
+        } else {
+            None
+        };
+
+        let mut sprite_uv_frames: Vec<[f32; 4]> = Vec::new();
+        let mut first_frame_aspect: Option<f32> = None;
+        let mut uploaded_bc = false;
+        let texture = mat_pass
+            .textures
+            .first()
+            .and_then(|t| t.as_deref())
+            .and_then(|tref| assets.read_texture_bytes(tref))
+            .and_then(|(resolved, bytes)| {
+                let tf = TexFile::from_bytes(&bytes).ok()?;
+                if let Some(sheet) = &tf.spritesheet {
+                    let tw = tf.header.texture_width.max(1) as f32;
+                    let th = tf.header.texture_height.max(1) as f32;
+                    for f in &sheet.frames {
+                        if first_frame_aspect.is_none() {
+                            let fw = f.width.abs().max(f.width_y.abs()).max(1.0);
+                            let fh = f.height.abs().max(f.height_x.abs()).max(1.0);
+                            first_frame_aspect = Some((fh / fw).clamp(0.1, 10.0));
+                        }
+                        sprite_uv_frames.push(sprite_frame_to_uv_rect(f, tw, th));
+                    }
+                }
+                let gpu_tex = GpuTexture::from_tex_file(gpu, &tf, &resolved).ok()?;
+                uploaded_bc = gpu_tex.is_bc_compressed;
+                Some(Arc::new(gpu_tex))
+            })
+            .unwrap_or_else(|| Arc::clone(fallback_particle));
+
+        let tex_aspect = first_frame_aspect.unwrap_or_else(|| {
+            (texture.image_size.1 as f32 / texture.image_size.0.max(1) as f32).clamp(0.1, 10.0)
+        });
+        let perspective = (def.flags.unwrap_or(0) & 4) != 0;
+        // Perspective camera distance from the scene's `perspectiveoverridefov` (or `fov`, default 50°):
+        // `camera_z = ortho_h / (2 * tan(fov_y / 2))`.
+        let half_fov_rad = (perspective_fov_deg.clamp(10.0, 160.0) * 0.5).to_radians();
+        let camera_z = (ortho_height.max(64.0) / (2.0 * half_fov_rad.tan())).max(120.0);
+
+        let default_uv_rect = [0.0, 0.0, texture.uv_scale[0], texture.uv_scale[1]];
+
+        let raw_base_max = def.maxcount.unwrap_or(128).clamp(1, 4096);
+        let base_max = child_maxcount_cap
+            .map_or(raw_base_max, |cap| raw_base_max.min(cap.clamp(1, 4096)))
+            as f32;
+        // Match WE's C++ integer truncation (`int(maxcount * count)`): when an explicit
+        // `instanceoverride.count` scales a system below 1 (e.g. `magic_charge_rays` `8 * 0.07 = 0.56`),
+        // it emits 0 particles instead of rounding up to 1. Quality `density_scale` alone never
+        // zeroes out a `>= 1` emitter.
+        let max_count = effective_particle_max_count(base_max, raw_ov_count, ov.count);
+        let avg_lifetime = def
+            .initializer
+            .iter()
+            .find(|i| i.name == "lifetimerandom")
+            .map_or(3.0, |i| {
+                let lo = i.get_f32("min").unwrap_or(1.0);
+                let hi = i.get_f32("max").unwrap_or(lo);
+                0.5 * (lo + hi)
+            })
+            .max(0.05)
+            * ov.lifetime.max(0.05);
+
+        let emitters = parse_emitters(&def.emitter);
+        if emitters.is_empty() {
+            return None;
+        }
+        let renderer_kind = parse_renderer(&def.renderer);
+
+        let has_refract_combo = mat_pass.combos.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("REFRACT")
+                && match v {
+                    Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+                    Value::Bool(b) => *b,
+                    Value::String(s) => s.trim().parse::<i64>().unwrap_or(0) != 0,
+                    _ => false,
+                }
+        });
+        let uses_refract = has_refract_combo && refract_bg_rt.is_some();
+        let mut normal_mode = 0.0f32;
+        let normal_texture = if uses_refract {
+            mat_pass
+                .textures
+                .get(1)
+                .and_then(|t| t.as_deref())
+                .and_then(|tref| assets.read_texture_bytes(tref))
+                .and_then(|(resolved, bytes)| {
+                    let tf = TexFile::from_bytes(&bytes).ok()?;
+                    let gpu_tex = GpuTexture::from_tex_file(gpu, &tf, &resolved).ok()?;
+                    normal_mode = if gpu_tex.format == wgpu::TextureFormat::Rg8Unorm {
+                        1.0
+                    } else {
+                        2.0
+                    };
+                    Some(Arc::new(gpu_tex))
+                })
+        } else {
+            None
+        };
+        let refract_amount = mat_pass
+            .constantshadervalues
+            .iter()
+            .find(|(k, _)| {
+                let lc = k.to_ascii_lowercase();
+                lc.contains("refract_amount") || lc == "refractamount"
+            })
+            .and_then(|(_, v)| match v {
+                Value::Number(n) => n.as_f64().map(|f| f as f32),
+                Value::String(s) => s.trim().parse::<f32>().ok(),
+                _ => None,
+            })
+            .unwrap_or(0.05)
+            .clamp(-1.0, 1.0);
+        let overbright = mat_pass
+            .constantshadervalues
+            .iter()
+            .find(|(k, _)| k.to_ascii_lowercase().contains("overbright"))
+            .and_then(|(_, v)| match v {
+                Value::Number(n) => n.as_f64().map(|f| f as f32),
+                Value::String(s) => s.trim().parse::<f32>().ok(),
+                _ => None,
+            })
+            .unwrap_or(1.0)
+            .clamp(0.0, 5.0);
+
+        let shader = gpu
+            .device()
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(if uses_refract {
+                    "we-particle-refract-shader"
+                } else {
+                    "we-particle-shader"
+                }),
+                source: wgpu::ShaderSource::Wgsl(
+                    if uses_refract {
+                        PARTICLE_REFRACT_WGSL
+                    } else {
+                        PARTICLE_WGSL
+                    }
+                    .into(),
+                ),
+            });
+
+        let mut bgl_entries = vec![
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ];
+        if uses_refract {
+            for (tb, sb) in [(3, 4), (5, 6)] {
+                bgl_entries.push(wgpu::BindGroupLayoutEntry {
+                    binding: tb,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                });
+                bgl_entries.push(wgpu::BindGroupLayoutEntry {
+                    binding: sb,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                });
+            }
+        }
+        let bgl = Arc::new(gpu.device().create_bind_group_layout(
+            &wgpu::BindGroupLayoutDescriptor {
+                label: Some("we-particle-bgl"),
+                entries: &bgl_entries,
+            },
+        ));
+
+        let uniform_buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("particle-ubo-{name}")),
+            size: size_of::<ParticleUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let normal_bind_tex = normal_texture.as_ref().unwrap_or(fallback_white);
+        let bg_bind_tex = refract_bg_rt.unwrap_or(fallback_white);
+        let mut bg_entries = vec![
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&texture.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&texture.sampler),
+            },
+        ];
+        if uses_refract {
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&normal_bind_tex.view),
+            });
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(&normal_bind_tex.sampler),
+            });
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&bg_bind_tex.view),
+            });
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::Sampler(&bg_bind_tex.sampler),
+            });
+        }
+        let bind_group = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&format!("particle-bg-{name}")),
+            layout: &bgl,
+            entries: &bg_entries,
+        });
+
+        let pl = gpu
+            .device()
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("we-particle-pl"),
+                bind_group_layouts: &[Some(bgl.as_ref())],
+                immediate_size: 0,
+            });
+
+        let blend = particle_blend_state(mat_pass.blending.as_deref());
+        let custom_shader = ParticleCustomShader::try_compile(
+            gpu,
+            assets,
+            &name,
+            &mat_pass,
+            user_props,
+            &texture,
+            fallback_white,
+            !sprite_uv_frames.is_empty(),
+            matches!(
+                renderer_kind,
+                RendererKind::SpriteTrail { .. } | RendererKind::RopeTrail { .. }
+            ),
+            max_count.max(1),
+            target_format,
+            blend,
+            depth_stencil.clone(),
+        );
+        let pipeline = Arc::new(gpu.device().create_render_pipeline(
+            &wgpu::RenderPipelineDescriptor {
+                label: Some(&format!("we-particle-rp-{name}")),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(ParticleInstance::LAYOUT)],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend: Some(blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: depth_stencil.clone(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            },
+        ));
+
+        let instance_buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("particle-inst-{name}")),
+            size: (max_count.max(1) * size_of::<ParticleInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let channel_mode = match texture.format {
+            wgpu::TextureFormat::R8Unorm => 1.0,
+            wgpu::TextureFormat::Rg8Unorm => 2.0,
+            _ => 0.0,
+        };
+        let emit_len = emitters.len();
+        // Load static child particle systems (`children: [{ name: "particles/..." }]`),
+        // e.g. `magic_charge_rays.json` under `magic_charge.json` and `snowstormfog.json` under `snowstorm.json`.
+        let mut children = Vec::new();
+        if let Some(child_defs) = def.children.as_ref() {
+            for (ci, child_def) in child_defs.iter().enumerate() {
+                if child_def.name.is_empty() {
+                    continue;
+                }
+                let is_static_child = child_def
+                    .child_type
+                    .as_deref()
+                    .is_none_or(|t| t.eq_ignore_ascii_case("static") || t.is_empty());
+                if !is_static_child {
+                    continue;
+                }
+                let c_origin = child_def
+                    .origin
+                    .as_deref()
+                    .and_then(parse_vec3_str)
+                    .unwrap_or([0.0; 3]);
+                let c_scale = child_def
+                    .scale
+                    .as_deref()
+                    .and_then(parse_vec3_str)
+                    .unwrap_or([1.0; 3]);
+                let c_angles = child_def
+                    .angles
+                    .as_deref()
+                    .and_then(parse_vec3_str)
+                    .unwrap_or([0.0; 3]);
+                let c_seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add((ci as u64 + 1).wrapping_mul(1442695040888963407));
+                if let Some((child_layer, _)) = Self::load_with_depth(
+                    gpu,
+                    assets,
+                    format!("{name}::child{ci}"),
+                    &child_def.name,
+                    c_origin,
+                    c_scale,
+                    c_angles,
+                    parent_transform,
+                    parallax_depth,
+                    color,
+                    brightness,
+                    alpha,
+                    instance_override,
+                    child_def.maxcount,
+                    user_props,
+                    ortho_height,
+                    perspective_fov_deg,
+                    target_format,
+                    depth_stencil.clone(),
+                    fallback_white,
+                    fallback_particle,
+                    refract_bg_rt,
+                    density_scale,
+                    c_seed,
+                    depth + 1,
+                ) {
+                    children.push(ChildParticleLayer {
+                        layer: child_layer,
+                        local_origin: c_origin,
+                        local_scale: c_scale,
+                        local_angles: c_angles,
+                        last_count: Cell::new(0),
+                    });
+                }
+            }
+        }
+
+        let layer = Self {
+            name,
+            origin,
+            scale,
+            angles,
+            parent_transform,
+            parallax_depth,
+            color: effective_color,
+            brightness,
+            alpha,
+            max_count,
+            count_mult: ov.count.max(0.01),
+            avg_lifetime,
+            speed_mult: ov.speed,
+            lifetime_mult: ov.lifetime,
+            size_mult: ov.size,
+            alpha_mult: ov.alpha,
+            rate_mult: ov.rate,
+            tex_aspect,
+            perspective,
+            camera_z,
+            color_override: ov.color_override,
+            user_color_blend,
+            seq_multiplier: def.sequencemultiplier.unwrap_or(1.0).max(0.01),
+            random_frame: def
+                .animationmode
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("randomframe")),
+            emitters,
+            initializers: def.initializer,
+            operators: def.operator,
+            resolved_cps: def
+                .controlpoint
+                .into_iter()
+                .map(|cp| {
+                    let off = cp
+                        .offset
+                        .as_deref()
+                        .and_then(parse_vec3_str)
+                        .unwrap_or([0.0; 3]);
+                    (cp.id, (cp.flags & 1) != 0, off)
+                })
+                .collect(),
+            renderer_kind,
+            sprite_uv_frames,
+            default_uv_rect,
+            channel_mode,
+            normal_mode,
+            refract_amount,
+            overbright,
+            uses_refract,
+            state: RefCell::new(ParticleSimState {
+                particles: Vec::with_capacity(max_count),
+                emit_accum: vec![0.0; emit_len],
+                did_burst: false,
+                sim_time: 0.0,
+                last_render_time: None,
+                rng: FastRng::new(seed),
+                scratch_instances: Vec::with_capacity(max_count),
+                scratch_custom_verts: Vec::with_capacity(if custom_shader.is_some() {
+                    max_count * 6
+                } else {
+                    0
+                }),
+                scratch_ubo: Vec::with_capacity(256),
+                last_ubo: None,
+            }),
+            bgl,
+            pipeline,
+            uniform_buffer,
+            bind_group,
+            instance_buffer,
+            texture,
+            normal_texture,
+            refract_bg_texture: if uses_refract {
+                refract_bg_rt.cloned()
+            } else {
+                None
+            },
+            custom_shader,
+            last_self_count: Cell::new(0),
+            children,
+        };
+
+        // Pre-warm continuous emitters (`rate > 0`) respecting `starttime` (up to 60s so slow
+        // drifting clouds like dust motes reach steady-state spatial distribution); burst-only
+        // emitters (`rate == 0`) respect `starttime` directly.
+        let has_continuous_emitter = layer.emitters.iter().any(|e| match e {
+            EmitterKind::SphereRandom { rate, .. } | EmitterKind::BoxRandom { rate, .. } => {
+                *rate > 0.0
+            }
+        });
+        let prewarm = if has_continuous_emitter {
+            def.starttime
+                .unwrap_or(0.0)
+                .max(avg_lifetime.clamp(0.5, 4.0))
+                .clamp(0.5, 60.0)
+        } else {
+            def.starttime.unwrap_or(0.0).clamp(0.0, 60.0)
+        };
+        if prewarm > 0.0 {
+            layer.advance_by(prewarm, [0.0; 3]);
+        } else {
+            // Trigger instantaneous bursts at t=0 without advancing positions.
+            layer.step_once(0.0, [0.0; 3]);
+        }
+
+        Some((layer, uploaded_bc))
+    }
+
+    /// Returns `true` when this particle system samples `_rt_FullFrameBuffer` for refraction
+    /// (`REFRACT=1`), requiring a scene snapshot copy prior to drawing.
+    #[must_use]
+    pub fn needs_scene_capture(&self) -> bool {
+        self.uses_refract || self.children.iter().any(|c| c.layer.needs_scene_capture())
+    }
+
+    /// Spawns a fresh runtime particle instance sharing this template's compiled pipeline and texture
+    /// (used for `thisScene.createLayer('particles/*.json')` dynamic bursts).
+    #[must_use]
+    pub fn spawn_instance(
+        &self,
+        gpu: &GpuContext,
+        name: String,
+        spawn_time: f32,
+        seed: u64,
+    ) -> Self {
+        let uniform_buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("particle-dyn-ubo-{name}")),
+            size: size_of::<ParticleUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut bg_entries = vec![
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&self.texture.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&self.texture.sampler),
+            },
+        ];
+        if self.uses_refract {
+            let n_tex = self.normal_texture.as_ref().unwrap_or(&self.texture);
+            let bg_tex = self.refract_bg_texture.as_ref().unwrap_or(&self.texture);
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&n_tex.view),
+            });
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(&n_tex.sampler),
+            });
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&bg_tex.view),
+            });
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::Sampler(&bg_tex.sampler),
+            });
+        }
+        let bind_group = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&format!("particle-dyn-bg-{name}")),
+            layout: self.bgl.as_ref(),
+            entries: &bg_entries,
+        });
+        let instance_buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("particle-dyn-inst-{name}")),
+            size: (self.max_count.max(1) * size_of::<ParticleInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let inst_name = name.clone();
+        let inst = Self {
+            name,
+            origin: [0.0; 3],
+            scale: [1.0; 3],
+            angles: [0.0; 3],
+            parent_transform: [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+            parallax_depth: [0.0; 2],
+            color: self.color,
+            brightness: self.brightness,
+            alpha: self.alpha,
+            max_count: self.max_count,
+            count_mult: self.count_mult,
+            avg_lifetime: self.avg_lifetime,
+            speed_mult: self.speed_mult,
+            lifetime_mult: self.lifetime_mult,
+            size_mult: self.size_mult,
+            alpha_mult: self.alpha_mult,
+            rate_mult: self.rate_mult,
+            tex_aspect: self.tex_aspect,
+            perspective: self.perspective,
+            camera_z: self.camera_z,
+            color_override: self.color_override,
+            user_color_blend: self.user_color_blend,
+            seq_multiplier: self.seq_multiplier,
+            random_frame: self.random_frame,
+            emitters: self.emitters.clone(),
+            initializers: self.initializers.clone(),
+            operators: self.operators.clone(),
+            resolved_cps: self.resolved_cps.clone(),
+            renderer_kind: self.renderer_kind,
+            sprite_uv_frames: self.sprite_uv_frames.clone(),
+            default_uv_rect: self.default_uv_rect,
+            channel_mode: self.channel_mode,
+            normal_mode: self.normal_mode,
+            refract_amount: self.refract_amount,
+            overbright: self.overbright,
+            uses_refract: self.uses_refract,
+            state: RefCell::new(ParticleSimState {
+                particles: Vec::with_capacity(self.max_count.min(64)),
+                emit_accum: vec![0.0; self.emitters.len()],
+                did_burst: false,
+                sim_time: 0.0,
+                last_render_time: Some(spawn_time),
+                rng: FastRng::new(seed),
+                scratch_instances: Vec::with_capacity(self.max_count.min(64)),
+                scratch_custom_verts: Vec::new(),
+                scratch_ubo: Vec::new(),
+                last_ubo: None,
+            }),
+            bgl: Arc::clone(&self.bgl),
+            pipeline: Arc::clone(&self.pipeline),
+            uniform_buffer,
+            bind_group,
+            instance_buffer,
+            texture: Arc::clone(&self.texture),
+            normal_texture: self.normal_texture.clone(),
+            refract_bg_texture: self.refract_bg_texture.clone(),
+            custom_shader: self
+                .custom_shader
+                .as_ref()
+                .map(|cs| cs.clone_for_spawn(gpu, &inst_name, self.max_count)),
+            last_self_count: Cell::new(0),
+            children: self
+                .children
+                .iter()
+                .enumerate()
+                .map(|(ci, c)| ChildParticleLayer {
+                    layer: c.layer.spawn_instance(
+                        gpu,
+                        format!("{inst_name}::child{ci}"),
+                        spawn_time,
+                        seed.wrapping_add(ci as u64 + 1),
+                    ),
+                    local_origin: c.local_origin,
+                    local_scale: c.local_scale,
+                    local_angles: c.local_angles,
+                    last_count: Cell::new(0),
+                })
+                .collect(),
+        };
+        inst.step_once(0.0, [0.0; 3]);
+        inst
+    }
+
+    /// Advances the particle simulation to `time_sec` and uploads active instances to the GPU.
+    /// Returns `true` if this particle layer reacts to cursor coordinates (either via a
+    /// pointer-locked control point or a custom particle shader that may read `g_PointerPosition`).
+    #[must_use]
+    pub fn uses_cursor(&self) -> bool {
+        self.custom_shader.is_some()
+            || self.resolved_cps.iter().any(|&(_, lock, _)| lock)
+            || self.children.iter().any(|c| c.layer.uses_cursor())
+    }
+
+    /// Returns the number of live instances ready to draw (including attached static children).
+    pub fn update_and_upload(
+        &self,
+        gpu: &GpuContext,
+        frame: &ParticleFrameContext,
+        time_sec: f32,
+    ) -> u32 {
+        let self_count = self.update_and_upload_self(gpu, frame, time_sec);
+        self.last_self_count.set(self_count);
+        let mut total = self_count;
+        for child in &self.children {
+            let local_m = mat4_trs(child.local_origin, child.local_angles, child.local_scale);
+            let child_model = mat4_mul(frame.model, local_m);
+            let child_mvp = mat4_mul(frame.vp, child_model);
+            let child_frame = ParticleFrameContext {
+                mvp: child_mvp,
+                model: child_model,
+                vp: frame.vp,
+                eye_position: frame.eye_position,
+                view_right: frame.view_right,
+                view_up: frame.view_up,
+                view_forward: frame.view_forward,
+                cursor_world: frame.cursor_world,
+            };
+            let c = child.layer.update_and_upload(gpu, &child_frame, time_sec);
+            child.last_count.set(c);
+            total = total.saturating_add(c);
+        }
+        total
+    }
+
+    fn update_and_upload_self(
+        &self,
+        gpu: &GpuContext,
+        frame: &ParticleFrameContext,
+        time_sec: f32,
+    ) -> u32 {
+        let dt_total = {
+            let mut st = self.state.borrow_mut();
+            let dt = match st.last_render_time {
+                None => time_sec.clamp(0.0, 10.0),
+                Some(prev) => {
+                    if time_sec >= prev {
+                        (time_sec - prev).min(0.25)
+                    } else {
+                        0.0
+                    }
+                }
+            };
+            st.last_render_time = Some(time_sec);
+            dt
+        };
+
+        if dt_total > 0.0 {
+            let cursor_local = [
+                (frame.cursor_world[0] - self.origin[0]) / self.scale[0].abs().max(1e-3),
+                (frame.cursor_world[1] - self.origin[1]) / self.scale[1].abs().max(1e-3),
+                (frame.cursor_world[2] - self.origin[2]) / self.scale[2].abs().max(1e-3),
+            ];
+            self.advance_by(dt_total, cursor_local);
+        }
+
+        if let Some(ref custom) = self.custom_shader {
+            let mut st = self.state.borrow_mut();
+            let ParticleSimState {
+                particles,
+                scratch_custom_verts,
+                scratch_ubo,
+                ..
+            } = &mut *st;
+            scratch_custom_verts.clear();
+            const CORNERS: [[f32; 2]; 6] = [
+                [0.0, 0.0],
+                [0.0, 1.0],
+                [1.0, 1.0],
+                [0.0, 0.0],
+                [1.0, 1.0],
+                [1.0, 0.0],
+            ];
+            let layer_alpha = self.alpha * self.alpha_mult;
+            let mut live = 0usize;
+            for p in particles.iter() {
+                if live >= self.max_count || p.alpha <= 0.001 || p.size <= 1e-5 {
+                    continue;
+                }
+                let p_size = p.size * 0.5;
+                let age_frac = (p.age / p.lifetime.max(1e-4)).clamp(0.0, 1.0);
+                let col = [
+                    p.color[0] * self.color[0] * self.brightness,
+                    p.color[1] * self.color[1] * self.brightness,
+                    p.color[2] * self.color[2] * self.brightness,
+                    p.alpha * layer_alpha,
+                ];
+                let tc4_c1 = [p.vel[0], p.vel[1], p.vel[2], age_frac];
+                for c in CORNERS {
+                    scratch_custom_verts.push(ParticleCustomVertex {
+                        position: p.pos,
+                        tc4: [c[0], c[1], p.rot_z, p_size],
+                        color: col,
+                        tc2: [0.0, 0.0],
+                        tc4_c1,
+                    });
+                }
+                live += 1;
+            }
+            if live > 0 {
+                if let Some(ref vs_ubo) = custom.vs_ubo {
+                    custom.pack_ubo(
+                        true,
+                        frame,
+                        time_sec,
+                        self.tex_aspect,
+                        self.renderer_kind,
+                        scratch_ubo,
+                    );
+                    gpu.queue().write_buffer(vs_ubo, 0, scratch_ubo);
+                }
+                if let Some(ref fs_ubo) = custom.fs_ubo {
+                    custom.pack_ubo(
+                        false,
+                        frame,
+                        time_sec,
+                        self.tex_aspect,
+                        self.renderer_kind,
+                        scratch_ubo,
+                    );
+                    gpu.queue().write_buffer(fs_ubo, 0, scratch_ubo);
+                }
+                gpu.queue().write_buffer(
+                    &custom.vertex_buffer,
+                    0,
+                    ParticleCustomVertex::slice_as_bytes(scratch_custom_verts),
+                );
+            }
+            return live as u32;
+        }
+
+        let ubo = ParticleUniforms {
+            mvp: frame.mvp,
+            tint: [
+                self.color[0] * self.brightness,
+                self.color[1] * self.brightness,
+                self.color[2] * self.brightness,
+                self.alpha * self.alpha_mult,
+            ],
+            params: [
+                self.channel_mode,
+                self.normal_mode,
+                self.refract_amount,
+                self.overbright,
+            ],
+        };
+
+        let mut st = self.state.borrow_mut();
+        let ubo_bytes = ubo.as_bytes();
+        if st.last_ubo.as_ref().map(|b| b.as_slice()) != Some(ubo_bytes) {
+            gpu.queue().write_buffer(&self.uniform_buffer, 0, ubo_bytes);
+            if let Ok(arr) = ubo_bytes.try_into() {
+                st.last_ubo = Some(arr);
+            }
+        }
+        let ParticleSimState {
+            particles,
+            scratch_instances,
+            ..
+        } = &mut *st;
+        scratch_instances.clear();
+
+        let frame_count = self.sprite_uv_frames.len();
+        for p in particles.iter() {
+            if p.alpha <= 0.001 || p.size <= 1e-5 {
+                continue;
+            }
+            // In Wallpaper Engine, `sizerandom` specifies a half-scale particle size (`size * 0.5`)
+            // in local emitter space; scaling by `0.5` aligns fog, light shafts, leaves, fireflies,
+            // and raindrops with real WE proportions.
+            let half_size = p.size * 0.5;
+            let (dir_x, dir_y, mut width, mut height) = match self.renderer_kind {
+                RendererKind::Sprite => {
+                    let (s, c) = p.rot_z.sin_cos();
+                    (s, c, half_size, half_size * self.tex_aspect)
+                }
+                RendererKind::SpriteTrail {
+                    length,
+                    min_length,
+                    max_length,
+                } => {
+                    let raw_speed = (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]).sqrt();
+                    let (dx, dy) = if raw_speed > 1e-3 {
+                        (p.vel[0] / raw_speed, p.vel[1] / raw_speed)
+                    } else {
+                        (0.0, 1.0)
+                    };
+                    // WE `spritetrail` (`ComputeParticleTrailTangents` + `ComputeParticlePosition`):
+                    // shares the same `in_ParticleSize = size * 0.5` basis as `Sprite`, stretching
+                    // along the effective velocity (`raw_speed * speed_mult * length * tex_aspect`).
+                    let eff_speed = raw_speed * self.speed_mult.max(0.01);
+                    let up_scale = (eff_speed * length)
+                        .min(max_length)
+                        .max(min_length.max(1.0));
+                    (dx, dy, half_size, half_size * up_scale * self.tex_aspect)
+                }
+                RendererKind::RopeTrail {
+                    length,
+                    min_length,
+                    max_length,
+                } => {
+                    let raw_speed = (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]).sqrt();
+                    let (dx, dy) = if raw_speed > 1e-3 {
+                        (p.vel[0] / raw_speed, p.vel[1] / raw_speed)
+                    } else {
+                        (0.0, 1.0)
+                    };
+                    // WE `ropetrail`/`rope` `length` is trail duration in seconds, so world-space
+                    // trail length is `eff_speed * length` (half-length `0.5 * eff_speed * length`),
+                    // clamped by `[min_length, max_length]` in world units.
+                    let eff_speed = raw_speed * self.speed_mult.max(0.01);
+                    let world_len = (eff_speed * length).clamp(min_length, max_length);
+                    let half_len = (0.5 * world_len).max(half_size);
+                    (dx, dy, half_size, half_len)
+                }
+            };
+
+            let mut inst_alpha = p.alpha;
+            let (px, py, pz) = if self.perspective {
+                // True perspective projection using `camera_z = ortho_h / (2 * tan(fov_y / 2))`.
+                // Cull particles behind the camera near plane and apply a smooth near-plane fade
+                // instead of clamping behind-camera Z onto a flat plane.
+                let depth = self.camera_z - p.pos[2];
+                let near_clip = (self.camera_z * 0.08).max(24.0);
+                if depth <= near_clip {
+                    continue;
+                }
+                let near_fade_end = near_clip * 2.75;
+                let near_fade =
+                    ((depth - near_clip) / (near_fade_end - near_clip).max(1.0)).clamp(0.0, 1.0);
+                let persp = (self.camera_z / depth).clamp(0.25, 10.0);
+                width *= persp;
+                height *= persp;
+                inst_alpha *= near_fade;
+                (p.pos[0] * persp, p.pos[1] * persp, 0.0)
+            } else {
+                (p.pos[0], p.pos[1], p.pos[2])
+            };
+
+            let uv_rect = if frame_count > 0 {
+                let idx = if self.random_frame {
+                    p.frame_seed % frame_count
+                } else {
+                    let frac = (p.age / p.lifetime.max(1e-4)) * self.seq_multiplier;
+                    ((frac * frame_count as f32) as usize) % frame_count
+                };
+                self.sprite_uv_frames[idx]
+            } else {
+                self.default_uv_rect
+            };
+
+            let final_rgb = if let Some((c1, c2)) = self.user_color_blend {
+                let t = p.color[0].clamp(0.0, 1.0);
+                [
+                    c1[0] + (c2[0] - c1[0]) * t,
+                    c1[1] + (c2[1] - c1[1]) * t,
+                    c1[2] + (c2[2] - c1[2]) * t,
+                ]
+            } else {
+                p.color
+            };
+            if self.user_color_blend.is_some() {
+                inst_alpha *= 0.5;
+            }
+            scratch_instances.push(ParticleInstance {
+                pos_rot: [px, py, pz, 0.0],
+                axis_size: [dir_x, dir_y, width, height],
+                color_rgba: [final_rgb[0], final_rgb[1], final_rgb[2], inst_alpha],
+                uv_rect,
+            });
+        }
+
+        let count = scratch_instances.len().min(self.max_count);
+        if count > 0 {
+            gpu.queue().write_buffer(
+                &self.instance_buffer,
+                0,
+                ParticleInstance::slice_as_bytes(&scratch_instances[..count]),
+            );
+        }
+        count as u32
+    }
+
+    /// Records the instanced (or custom-shader) draw call into an active render pass.
+    pub fn record_draw<'a>(&'a self, rpass: &mut wgpu::RenderPass<'a>, instance_count: u32) {
+        if instance_count == 0 {
+            return;
+        }
+        let self_count = if self.children.is_empty() {
+            instance_count
+        } else {
+            self.last_self_count.get()
+        };
+        if self_count > 0 {
+            if let Some(ref custom) = self.custom_shader {
+                rpass.set_pipeline(&custom.pipeline);
+                rpass.set_bind_group(0, &custom.vs_bind_group, &[]);
+                rpass.set_bind_group(1, &custom.fs_bind_group, &[]);
+                rpass.set_vertex_buffer(0, custom.vertex_buffer.slice(..));
+                rpass.draw(0..(self_count * 6), 0..1);
+            } else {
+                rpass.set_pipeline(&self.pipeline);
+                rpass.set_bind_group(0, &self.bind_group, &[]);
+                rpass.set_vertex_buffer(0, self.instance_buffer.slice(..));
+                rpass.draw(0..6, 0..self_count);
+            }
+        }
+        for child in &self.children {
+            let c = child.last_count.get();
+            if c > 0 {
+                child.layer.record_draw(rpass, c);
+            }
+        }
+    }
+
+    fn advance_by(&self, mut total_dt: f32, cursor_local: [f32; 3]) {
+        let max_step = if total_dt > 10.0 {
+            1.0 / 15.0
+        } else {
+            1.0 / 30.0
+        };
+        while total_dt > 1e-5 {
+            let step = total_dt.min(max_step);
+            total_dt -= step;
+            self.step_once(step * self.speed_mult.max(0.01), cursor_local);
+        }
+    }
+
+    fn resolve_control_point(&self, cp_id: u32, cursor_local: [f32; 3]) -> [f32; 3] {
+        if let Some(&(_, lock_to_pointer, off)) =
+            self.resolved_cps.iter().find(|&&(id, _, _)| id == cp_id)
+        {
+            if lock_to_pointer {
+                return [
+                    cursor_local[0] + off[0],
+                    cursor_local[1] + off[1],
+                    cursor_local[2] + off[2],
+                ];
+            }
+            return off;
+        }
+        [0.0; 3]
+    }
+
+    fn step_once(&self, dt: f32, cursor_local: [f32; 3]) {
+        if self.max_count == 0 {
+            return;
+        }
+        let mut st = self.state.borrow_mut();
+        st.sim_time += dt;
+        let sim_time = st.sim_time;
+
+        // 1. Emit new particles.
+        let do_burst = !st.did_burst;
+        st.did_burst = true;
+        for (idx, emitter) in self.emitters.iter().enumerate() {
+            let (rate, burst) = match emitter {
+                EmitterKind::SphereRandom {
+                    rate,
+                    instantaneous,
+                    ..
+                }
+                | EmitterKind::BoxRandom {
+                    rate,
+                    instantaneous,
+                    ..
+                } => {
+                    // Scale emission rate by `count_mult` and cap steady-state rate to `max_count / avg_lifetime`
+                    // so high-rate / low-maxcount systems (like `rainperspective` with `count=0.1`) stream
+                    // continuously instead of bursting to full capacity and stalling into pulsing waves.
+                    let desired = *rate * self.rate_mult * self.count_mult;
+                    let steady_cap = (self.max_count as f32 / self.avg_lifetime.max(0.1)) * 0.98;
+                    let eff_rate = desired.min(steady_cap.max(1.0));
+                    (eff_rate, if do_burst { *instantaneous } else { 0 })
+                }
+            };
+            st.emit_accum[idx] += rate * dt;
+            let to_spawn = (st.emit_accum[idx].floor() as u32).saturating_add(burst);
+            st.emit_accum[idx] -= st.emit_accum[idx].floor();
+
+            for _ in 0..to_spawn {
+                if st.particles.len() >= self.max_count {
+                    break;
+                }
+                let p = self.spawn_particle(emitter, &mut st.rng);
+                st.particles.push(p);
+            }
+        }
+
+        // 2. Integrate operators & age particles.
+        for p in &mut st.particles {
+            p.age += dt;
+            let u = (p.age / p.lifetime.max(1e-4)).clamp(0.0, 1.0);
+            p.alpha = p.base_alpha;
+            p.size = p.base_size;
+            p.color = p.base_color;
+
+            for op in &self.operators {
+                match op.name.as_str() {
+                    "movement" => {
+                        let grav = op.get_vec3("gravity").unwrap_or([0.0; 3]);
+                        let drag = op.get_f32("drag").unwrap_or(0.0).max(0.0);
+                        let damp = (1.0 - drag * dt).clamp(0.0, 1.0);
+                        for i in 0..3 {
+                            p.vel[i] = (p.vel[i] + grav[i] * dt) * damp;
+                            p.pos[i] += p.vel[i] * dt;
+                        }
+                    }
+                    "angularmovement" => {
+                        let force = op.get_vec3("force").unwrap_or([0.0; 3]);
+                        let drag = op.get_f32("drag").unwrap_or(0.0).max(0.0);
+                        let damp = (1.0 - drag * dt).clamp(0.0, 1.0);
+                        p.ang_vel_z = (p.ang_vel_z + force[2] * dt) * damp;
+                        p.rot_z += p.ang_vel_z * dt;
+                    }
+                    "alphafade" => {
+                        let fade_in = op.get_f32("fadeintime").unwrap_or(0.5);
+                        let fade_out = op.get_f32("fadeouttime").unwrap_or(0.5);
+                        let mut mult = 1.0f32;
+                        if fade_in > 1e-4 && u < fade_in {
+                            mult *= (u / fade_in).clamp(0.0, 1.0);
+                        }
+                        if fade_out < 1.0 - 1e-4 && u > fade_out {
+                            mult *= ((1.0 - u) / (1.0 - fade_out)).clamp(0.0, 1.0);
+                        }
+                        p.alpha *= mult;
+                    }
+                    "sizechange" => {
+                        let t0 = op.get_f32("starttime").unwrap_or(0.0);
+                        let t1 = op.get_f32("endtime").unwrap_or(1.0).max(t0 + 1e-4);
+                        let v0 = op.get_f32("startvalue").unwrap_or(1.0);
+                        // In WE, omitted `endvalue` on `sizechange` defaults to `0.0` (shrink out).
+                        let v1 = op.get_f32("endvalue").unwrap_or(0.0);
+                        let k = ((u - t0) / (t1 - t0)).clamp(0.0, 1.0);
+                        p.size *= v0 + (v1 - v0) * k;
+                    }
+                    "colorchange" => {
+                        let t0 = op.get_f32("starttime").unwrap_or(0.0);
+                        let t1 = op.get_f32("endtime").unwrap_or(1.0).max(t0 + 1e-4);
+                        let c0 = op.get_color_rgb("startvalue").unwrap_or(p.base_color);
+                        let c1 = op.get_color_rgb("endvalue").unwrap_or(p.base_color);
+                        let k = ((u - t0) / (t1 - t0)).clamp(0.0, 1.0);
+                        for i in 0..3 {
+                            p.color[i] = c0[i] + (c1[i] - c0[i]) * k;
+                        }
+                    }
+                    "oscillatealpha" => {
+                        let fmin = op.get_f32("frequencymin").unwrap_or(1.0);
+                        let fmax = op.get_f32("frequencymax").unwrap_or(fmin).max(fmin);
+                        let smin = op.get_f32("scalemin").unwrap_or(0.0);
+                        let smax = op.get_f32("scalemax").unwrap_or(1.0);
+                        let freq = fmin + (fmax - fmin) * (p.seed * 7.13).fract();
+                        let wave = 0.5 + 0.5 * (sim_time * freq + p.seed * TAU).sin();
+                        p.alpha *= smin + (smax - smin) * wave;
+                    }
+                    "oscillatesize" => {
+                        let fmin = op.get_f32("frequencymin").unwrap_or(1.0);
+                        let fmax = op.get_f32("frequencymax").unwrap_or(fmin).max(fmin);
+                        let smin = op.get_f32("scalemin").unwrap_or(0.8);
+                        let smax = op.get_f32("scalemax").unwrap_or(1.2);
+                        let freq = fmin + (fmax - fmin) * (p.seed * 11.37).fract();
+                        let wave = 0.5 + 0.5 * (sim_time * freq + p.seed * TAU).sin();
+                        p.size *= smin + (smax - smin) * wave;
+                    }
+                    "oscillateposition" => {
+                        let fmin = op.get_f32("frequencymin").unwrap_or(0.5);
+                        let fmax = op.get_f32("frequencymax").unwrap_or(fmin).max(fmin);
+                        let smin = op.get_f32("scalemin").unwrap_or(10.0);
+                        let smax = op.get_f32("scalemax").unwrap_or(smin).max(smin);
+                        let mask = op.get_vec3("mask").unwrap_or([1.0, 1.0, 0.0]);
+                        let freq = fmin + (fmax - fmin) * (p.seed * 5.71).fract();
+                        let scale = smin + (smax - smin) * (p.seed * 13.19).fract();
+                        let t = sim_time * freq + p.seed * TAU;
+                        p.pos[0] += t.cos() * scale * mask[0] * dt;
+                        p.pos[1] += (t * 0.7).sin() * scale * mask[1] * dt;
+                        p.pos[2] += (t * 0.5).cos() * scale * mask[2] * dt;
+                    }
+                    "turbulence" => {
+                        let speed = op.get_f32("speedmin").unwrap_or(50.0);
+                        let scale = op.get_f32("scale").unwrap_or(0.01);
+                        let ts = op.get_f32("timescale").unwrap_or(1.0);
+                        let nx = (p.pos[1] * scale + sim_time * ts + p.seed * 13.7).sin();
+                        let ny = (p.pos[0] * scale - sim_time * ts + p.seed * 7.3).cos();
+                        p.vel[0] += nx * speed * dt;
+                        p.vel[1] += ny * speed * dt;
+                    }
+                    "vortex" => {
+                        let off = op.get_vec3("offset").unwrap_or([0.0; 3]);
+                        let speed = op.get_f32("speedinner").unwrap_or(50.0);
+                        let dx = p.pos[0] - off[0];
+                        let dy = p.pos[1] - off[1];
+                        let dist = (dx * dx + dy * dy).sqrt().max(1.0);
+                        p.vel[0] += (-dy / dist) * speed * dt;
+                        p.vel[1] += (dx / dist) * speed * dt;
+                    }
+                    "controlpointattract" => {
+                        let cp_id = op.get_f32("controlpoint").unwrap_or(0.0).max(0.0) as u32;
+                        let cp_pos = self.resolve_control_point(cp_id, cursor_local);
+                        let extra_orig = op.get_vec3("origin").unwrap_or([0.0; 3]);
+                        let target = [
+                            cp_pos[0] + extra_orig[0],
+                            cp_pos[1] + extra_orig[1],
+                            cp_pos[2] + extra_orig[2],
+                        ];
+                        let scale = op.get_f32("scale").unwrap_or(100.0);
+                        let threshold = op.get_f32("threshold").unwrap_or(512.0).max(1.0);
+                        let dx = target[0] - p.pos[0];
+                        let dy = target[1] - p.pos[1];
+                        let dz = target[2] - p.pos[2];
+                        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                        if dist > 1e-3 && dist < threshold {
+                            let inv_d = 1.0 / dist;
+                            let falloff = 1.0 - (dist / threshold);
+                            let accel = scale * falloff * dt;
+                            p.vel[0] += dx * inv_d * accel;
+                            p.vel[1] += dy * inv_d * accel;
+                            p.vel[2] += dz * inv_d * accel;
+                        }
+                    }
+                    "capvelocity" => {
+                        let max_spd = op.get_f32("maxspeed").unwrap_or(500.0).max(0.0);
+                        let spd_sq =
+                            p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2];
+                        if spd_sq > max_spd * max_spd && spd_sq > 1e-6 {
+                            let factor = max_spd / spd_sq.sqrt();
+                            p.vel[0] *= factor;
+                            p.vel[1] *= factor;
+                            p.vel[2] *= factor;
+                        }
+                    }
+                    "collisionplane" => {
+                        let plane_y = op.get_vec3("origin").map_or(0.0, |v| v[1]);
+                        let bounce = op.get_f32("bouncefactor").unwrap_or(0.5).clamp(0.0, 2.0);
+                        let behavior = op
+                            .params
+                            .get("behavior")
+                            .and_then(Value::as_str)
+                            .unwrap_or("bounce");
+                        if p.pos[1] < plane_y {
+                            if behavior.eq_ignore_ascii_case("delete") {
+                                p.age = p.lifetime;
+                            } else {
+                                p.pos[1] = plane_y;
+                                if p.vel[1] < 0.0 {
+                                    p.vel[1] = -p.vel[1] * bounce;
+                                }
+                            }
+                        }
+                    }
+                    "collisionbounds" => {
+                        let bmin = op.get_vec3("min").unwrap_or([-1000.0, -1000.0, -1000.0]);
+                        let bmax = op.get_vec3("max").unwrap_or([1000.0, 1000.0, 1000.0]);
+                        let bounce = op.get_f32("bouncefactor").unwrap_or(0.8).clamp(0.0, 2.0);
+                        for i in 0..3 {
+                            if p.pos[i] < bmin[i] {
+                                p.pos[i] = bmin[i];
+                                if p.vel[i] < 0.0 {
+                                    p.vel[i] = -p.vel[i] * bounce;
+                                }
+                            } else if p.pos[i] > bmax[i] {
+                                p.pos[i] = bmax[i];
+                                if p.vel[i] > 0.0 {
+                                    p.vel[i] = -p.vel[i] * bounce;
+                                }
+                            }
+                        }
+                    }
+                    "maintaindistance" => {
+                        let cp_id = op.get_f32("controlpoint").unwrap_or(0.0).max(0.0) as u32;
+                        let target = self.resolve_control_point(cp_id, cursor_local);
+                        let min_d = op.get_f32("distancemin").unwrap_or(0.0).max(0.0);
+                        let max_d = op.get_f32("distancemax").unwrap_or(512.0).max(min_d);
+                        let dx = p.pos[0] - target[0];
+                        let dy = p.pos[1] - target[1];
+                        let dz = p.pos[2] - target[2];
+                        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                        if dist > 1e-3 && (dist < min_d || dist > max_d) {
+                            let clamped = dist.clamp(min_d, max_d);
+                            let ratio = clamped / dist;
+                            p.pos[0] = target[0] + dx * ratio;
+                            p.pos[1] = target[1] + dy * ratio;
+                            p.pos[2] = target[2] + dz * ratio;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 3. Remove expired particles.
+        st.particles.retain(|p| p.age < p.lifetime);
+    }
+
+    fn spawn_particle(&self, emitter: &EmitterKind, rng: &mut FastRng) -> LiveParticle {
+        let pos = match emitter {
+            EmitterKind::SphereRandom {
+                origin,
+                directions,
+                dist_min,
+                dist_max,
+                ..
+            } => {
+                let theta = rng.range(0.0, TAU);
+                let u = rng.range(-1.0, 1.0);
+                let sin_phi = (1.0 - u * u).max(0.0).sqrt();
+                let dir = [sin_phi * theta.cos(), sin_phi * theta.sin(), u];
+                // Uniform 3D spherical volume sampling (`cbrt`) when Z spread is active;
+                // uniform 2D disc sampling (`sqrt`) for flat XY emitters.
+                let r_frac = if directions[2].abs() > 1e-4 && dist_max[2].abs() > 1e-4 {
+                    rng.f01().cbrt()
+                } else {
+                    rng.f01().sqrt()
+                };
+                [
+                    origin[0]
+                        + dir[0]
+                            * directions[0]
+                            * (dist_min[0] + (dist_max[0] - dist_min[0]) * r_frac),
+                    origin[1]
+                        + dir[1]
+                            * directions[1]
+                            * (dist_min[1] + (dist_max[1] - dist_min[1]) * r_frac),
+                    origin[2]
+                        + dir[2]
+                            * directions[2]
+                            * (dist_min[2] + (dist_max[2] - dist_min[2]) * r_frac),
+                ]
+            }
+            EmitterKind::BoxRandom {
+                origin,
+                directions,
+                dist_min,
+                dist_max,
+                ..
+            } => {
+                let mut out = *origin;
+                for i in 0..3 {
+                    let sign = if rng.f01() < 0.5 { -1.0 } else { 1.0 };
+                    let mag = rng.range(dist_min[i], dist_max[i]);
+                    out[i] += sign * mag * directions[i];
+                }
+                out
+            }
+        };
+
+        let mut lifetime = 3.0f32;
+        let mut size = 32.0f32;
+        let mut alpha = 1.0f32;
+        let mut color = [1.0f32; 3];
+        let mut vel = [0.0f32; 3];
+        let mut rot_z = 0.0f32;
+        let mut ang_vel_z = 0.0f32;
+
+        for init in &self.initializers {
+            let exp = init.get_f32("exponent").unwrap_or(1.0).max(0.01);
+            match init.name.as_str() {
+                "lifetimerandom" => {
+                    let lo = init.get_f32("min").unwrap_or(1.0);
+                    let hi = init.get_f32("max").unwrap_or(lo);
+                    lifetime = rng_exp_range(rng, lo, hi, exp).max(0.05);
+                }
+                "sizerandom" => {
+                    let lo = init.get_f32("min").unwrap_or(20.0);
+                    let hi = init.get_f32("max").unwrap_or(lo);
+                    size = rng_exp_range(rng, lo, hi, exp).max(1e-4);
+                }
+                "alpharandom" => {
+                    let lo = init.get_f32("min").unwrap_or(0.0);
+                    let hi = init.get_f32("max").unwrap_or(1.0);
+                    alpha = rng_exp_range(rng, lo, hi, exp).clamp(0.0, 1.0);
+                }
+                "colorrandom" => {
+                    let c0 = init.get_color_rgb("min").unwrap_or([1.0; 3]);
+                    let c1 = init.get_color_rgb("max").unwrap_or(c0);
+                    let k = rng.f01().powf(exp);
+                    for i in 0..3 {
+                        color[i] = c0[i] + (c1[i] - c0[i]) * k;
+                    }
+                }
+                "hsvcolorrandom" => {
+                    let h0 = init.get_f32("huemin").unwrap_or(0.0);
+                    let h1 = init.get_f32("huemax").unwrap_or(1.0).max(h0);
+                    let s0 = init.get_f32("saturationmin").unwrap_or(0.0);
+                    let s1 = init.get_f32("saturationmax").unwrap_or(1.0).max(s0);
+                    let v0 = init.get_f32("valuemin").unwrap_or(0.0);
+                    let v1 = init.get_f32("valuemax").unwrap_or(1.0).max(v0);
+                    let h = rng_exp_range(rng, h0, h1, exp).rem_euclid(1.0);
+                    let s = rng_exp_range(rng, s0, s1, exp).clamp(0.0, 1.0);
+                    let v = rng_exp_range(rng, v0, v1, exp).clamp(0.0, 1.0);
+                    color = hsv_to_rgb(h, s, v);
+                }
+                "velocityrandom" => {
+                    let v0 = init.get_vec3("min").unwrap_or([0.0; 3]);
+                    let v1 = init.get_vec3("max").unwrap_or(v0);
+                    for i in 0..3 {
+                        vel[i] += rng_exp_range(rng, v0[i], v1[i], exp);
+                    }
+                }
+                "turbulentvelocityrandom" => {
+                    let smin = init.get_f32("speedmin").unwrap_or(20.0);
+                    let smax = init.get_f32("speedmax").unwrap_or(smin);
+                    let spd = rng_exp_range(rng, smin, smax, exp);
+                    let ang = rng.range(0.0, TAU);
+                    vel[0] += ang.cos() * spd;
+                    vel[1] += ang.sin() * spd;
+                }
+                "rotationrandom" => {
+                    let lo = init.get_vec3("min").map_or(0.0, |v| v[2]);
+                    let hi = init.get_vec3("max").map_or(TAU, |v| v[2]);
+                    rot_z = rng_exp_range(rng, lo, hi, exp);
+                }
+                "angularvelocityrandom" => {
+                    let v0 = init.get_vec3("min").map_or(0.0, |v| v[2]);
+                    let v1 = init.get_vec3("max").map_or(v0, |v| v[2]);
+                    ang_vel_z = rng_exp_range(rng, v0, v1, exp);
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(ov_c) = self.color_override {
+            // Preserve the preset's relative brightness (e.g. dimmed `magic_charge_rays` at ~0.55)
+            // while replacing the hue with `instanceoverride.colorn`.
+            let base_peak = color[0].max(color[1]).max(color[2]).clamp(0.0, 1.0);
+            color = [
+                ov_c[0] * base_peak,
+                ov_c[1] * base_peak,
+                ov_c[2] * base_peak,
+            ];
+        }
+        lifetime = (lifetime * self.lifetime_mult).max(0.05);
+        size = (size * self.size_mult).max(1e-4);
+
+        LiveParticle {
+            pos,
+            vel,
+            rot_z,
+            ang_vel_z,
+            base_size: size,
+            size,
+            base_alpha: alpha,
+            alpha,
+            base_color: color,
+            color,
+            age: 0.0,
+            lifetime,
+            seed: rng.f01(),
+            frame_seed: rng.next_u64() as usize,
+        }
+    }
+}
+
+fn parse_emitters(entries: &[ParticleEntry]) -> Vec<EmitterKind> {
+    let mut out = Vec::new();
+    for e in entries {
+        let origin = e.get_vec3("origin").unwrap_or([0.0; 3]);
+        let directions = e.get_vec3("directions").unwrap_or([1.0, 1.0, 0.0]);
+        let dist_min = e.get_vec3("distancemin").unwrap_or([0.0; 3]);
+        let dist_max = e.get_vec3("distancemax").unwrap_or([256.0, 256.0, 0.0]);
+        let rate = e.get_f32("rate").unwrap_or(10.0).max(0.0);
+        let instantaneous = e.get_f32("instantaneous").unwrap_or(0.0).max(0.0) as u32;
+        if e.name.eq_ignore_ascii_case("boxrandom") {
+            out.push(EmitterKind::BoxRandom {
+                origin,
+                directions,
+                dist_min,
+                dist_max,
+                rate,
+                instantaneous,
+            });
+        } else {
+            out.push(EmitterKind::SphereRandom {
+                origin,
+                directions,
+                dist_min,
+                dist_max,
+                rate,
+                instantaneous,
+            });
+        }
+    }
+    out
+}
+
+fn parse_renderer(entries: &[ParticleEntry]) -> RendererKind {
+    for r in entries {
+        if r.name.eq_ignore_ascii_case("spritetrail") {
+            let length = r.get_f32("length").unwrap_or(0.01).max(0.0001);
+            let min_length = r.get_f32("minlength").unwrap_or(0.0).max(0.0);
+            let max_length = r.get_f32("maxlength").unwrap_or(100.0).max(1.0);
+            return RendererKind::SpriteTrail {
+                length,
+                min_length,
+                max_length,
+            };
+        }
+        if r.name.eq_ignore_ascii_case("rope") || r.name.eq_ignore_ascii_case("ropetrail") {
+            let length = r.get_f32("length").unwrap_or(0.5).max(0.01);
+            let min_length = r.get_f32("minlength").unwrap_or(0.0).max(0.0);
+            let max_length = r.get_f32("maxlength").unwrap_or(256.0).max(1.0);
+            return RendererKind::RopeTrail {
+                length,
+                min_length,
+                max_length,
+            };
+        }
+    }
+    RendererKind::Sprite
+}
+
+fn sprite_frame_to_uv_rect(frame: &TexSpriteFrame, tex_w: f32, tex_h: f32) -> [f32; 4] {
+    let u0 = (frame.x / tex_w).clamp(0.0, 1.0);
+    let v0 = (frame.y / tex_h).clamp(0.0, 1.0);
+    let w = (frame.width.abs().max(frame.width_y.abs()) / tex_w).clamp(1e-4, 1.0);
+    let h = (frame.height.abs().max(frame.height_x.abs()) / tex_h).clamp(1e-4, 1.0);
+    [u0, v0, (u0 + w).min(1.0), (v0 + h).min(1.0)]
+}
+
+fn particle_blend_state(blending: Option<&str>) -> wgpu::BlendState {
+    match blending
+        .unwrap_or("translucent")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "additive" => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        },
+        "screen" => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrc,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent::OVER,
+        },
+        _ => wgpu::BlendState::ALPHA_BLENDING,
+    }
+}
+
+fn effective_particle_max_count(base_max: f32, raw_ov_count: f32, scaled_ov_count: f32) -> usize {
+    if base_max * raw_ov_count < 1.0 {
+        0
+    } else {
+        ((base_max * scaled_ov_count).floor() as usize).clamp(1, 4096)
+    }
+}
+
+fn rng_exp_range(rng: &mut FastRng, lo: f32, hi: f32, exponent: f32) -> f32 {
+    let u = rng.f01().powf(exponent);
+    lo + (hi - lo) * u
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let h6 = h.rem_euclid(1.0) * 6.0;
+    let c = v * s;
+    let x = c * (1.0 - ((h6 % 2.0) - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = if h6 < 1.0 {
+        (c, x, 0.0)
+    } else if h6 < 2.0 {
+        (x, c, 0.0)
+    } else if h6 < 3.0 {
+        (0.0, c, x)
+    } else if h6 < 4.0 {
+        (0.0, x, c)
+    } else if h6 < 5.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    [r + m, g + m, b + m]
+}
+
+fn mat4_mul(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
+    let mut out = [0.0f32; 16];
+    for col in 0..4 {
+        for row in 0..4 {
+            out[col * 4 + row] = a[row] * b[col * 4]
+                + a[4 + row] * b[col * 4 + 1]
+                + a[8 + row] * b[col * 4 + 2]
+                + a[12 + row] * b[col * 4 + 3];
+        }
+    }
+    out
+}
+
+fn mat4_trs(origin: [f32; 3], angles: [f32; 3], scale: [f32; 3]) -> [f32; 16] {
+    let (sx, cx) = angles[0].sin_cos();
+    let (sy, cy) = angles[1].sin_cos();
+    let (sz, cz) = angles[2].sin_cos();
+    // Standard column-major T * Rz * Ry * Rx * S.
+    let r00 = cz * cy;
+    let r10 = sz * cy;
+    let r20 = -sy;
+    let r01 = cz * sy * sx - sz * cx;
+    let r11 = sz * sy * sx + cz * cx;
+    let r21 = cy * sx;
+    let r02 = cz * sy * cx + sz * sx;
+    let r12 = sz * sy * cx - cz * sx;
+    let r22 = cy * cx;
+    [
+        r00 * scale[0],
+        r10 * scale[0],
+        r20 * scale[0],
+        0.0,
+        r01 * scale[1],
+        r11 * scale[1],
+        r21 * scale[1],
+        0.0,
+        r02 * scale[2],
+        r12 * scale[2],
+        r22 * scale[2],
+        0.0,
+        origin[0],
+        origin[1],
+        origin[2],
+        1.0,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hsv_to_rgb_and_exp_range_produce_expected_distributions() {
+        let red = hsv_to_rgb(0.0, 1.0, 1.0);
+        assert!((red[0] - 1.0).abs() < 1e-5 && red[1].abs() < 1e-5 && red[2].abs() < 1e-5);
+        let cyan = hsv_to_rgb(0.5, 1.0, 1.0);
+        assert!(
+            cyan[0].abs() < 1e-5 && (cyan[1] - 1.0).abs() < 1e-5 && (cyan[2] - 1.0).abs() < 1e-5
+        );
+
+        let mut rng = FastRng::new(42);
+        let mut sum_exp5 = 0.0f32;
+        for _ in 0..1000 {
+            sum_exp5 += rng_exp_range(&mut rng, 50.0, 450.0, 5.0);
+        }
+        let avg = sum_exp5 / 1000.0;
+        // E[50 + 400 * U^5] = 50 + 400/6 = 116.7 (much smaller than uniform 250.0).
+        assert!(
+            avg > 90.0 && avg < 150.0,
+            "expected skewed avg ~117, got {avg}"
+        );
+
+        // `magic_charge_rays` (`maxcount = 8`) with `instanceoverride.count = 0.07`: `8 * 0.07 = 0.56` -> 0.
+        assert_eq!(effective_particle_max_count(8.0, 0.07, 0.07), 0);
+        // `magic_charge` (`maxcount = 32`) with `instanceoverride.count = 0.07`: `32 * 0.07 = 2.24` -> 2.
+        assert_eq!(effective_particle_max_count(32.0, 0.07, 0.07), 2);
+        // User quality `density_scale` alone must not zero out a 1-particle system.
+        assert_eq!(effective_particle_max_count(1.0, 1.0, 0.5), 1);
+    }
+}

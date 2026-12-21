@@ -1,0 +1,912 @@
+//! Phase 4b CLI subcommands:
+//! - `render-scene`: deterministic off-screen PNG rendering of Wallpaper Engine scenes.
+//! - `compare`: quantitative visual parity diff (PSNR, SSIM, p99 error, amplified diff PNG).
+//! - `run-scene`: live multi-monitor behind-icons scene wallpaper runner.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use frame_audio::{
+    AudioSpectrumSnapshot, MediaMetadataSnapshot, MediaPlaybackState as AudioMediaPlaybackState,
+    OtherAudioMonitor, SceneSoundPlayer, SmtcMediaMonitor, WasapiLoopbackCapture,
+};
+use frame_desktop_host::{
+    DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
+    SystemTrayIcon, TrayCommand, enable_per_monitor_dpi_awareness, trim_process_working_set,
+};
+use frame_render::{
+    Dx12PresentationMode, GpuContext, GpuContextConfig, GpuPowerProfile, GraphicsBackendPreference,
+    SceneAlignment, SceneAssetSource, SceneMonitorSurface, SceneQualityConfig, SceneRenderer,
+    compare_png_files,
+};
+
+use crate::{has_flag, install_ctrlc_flag, parse_opt_u64_flag, parse_str_flag, parse_u64_flag};
+
+/// `frame-tools render-scene <scene-dir-or-pkg> --out <out.png> [--size WxH] [--time 0.0] [--we-assets <path>]`
+pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
+    let scene_path = args
+        .first()
+        .filter(|a| !a.starts_with("--"))
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            "Usage: frame-tools render-scene <scene-dir-or-pkg> --out <out.png> [--size 1920x1080] [--time 0.0] [--we-assets <path>]".to_string()
+        })?;
+
+    let out_path = parse_str_flag(args, "--out")
+        .map(PathBuf::from)
+        .ok_or_else(|| "missing required `--out <out.png>` argument".to_string())?;
+    let (width, height) = parse_size_flag(args, "--size").unwrap_or((1920, 1080));
+    let time_sec = parse_str_flag(args, "--time")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(0.0);
+    let we_assets = parse_str_flag(args, "--we-assets").map(PathBuf::from);
+    let preset_dir = parse_str_flag(args, "--preset-dir").map(PathBuf::from);
+    let high_perf = has_flag(args, "--high-perf");
+    let demo_audio = has_flag(args, "--demo-audio");
+    let demo_media = has_flag(args, "--demo-media");
+    let demo_click = has_flag(args, "--demo-click");
+    let demo_pointer_move = has_flag(args, "--demo-pointer-move");
+
+    let cfg = GpuContextConfig {
+        #[cfg(target_os = "windows")]
+        backend: GraphicsBackendPreference::Dx12WithVulkanFallback,
+        #[cfg(not(target_os = "windows"))]
+        backend: GraphicsBackendPreference::VulkanWithGlFallback,
+        dx12_presentation: Dx12PresentationMode::DirectCompositionVisual,
+        power_profile: if high_perf {
+            GpuPowerProfile::HighPerformance
+        } else {
+            GpuPowerProfile::LowPower
+        },
+        allow_software_fallback: true,
+    };
+    let instance = GpuContext::create_instance(cfg);
+    let gpu = GpuContext::new(instance, None, cfg).map_err(|e| e.to_string())?;
+
+    let mut assets =
+        SceneAssetSource::open(&scene_path, we_assets.as_deref()).map_err(|e| e.to_string())?;
+    if let Some(ref pdir) = preset_dir
+        && let Ok(pproj) = frame_scene::WallpaperProject::load_from_dir(pdir)
+    {
+        let preset_ov = pproj.preset_overrides();
+        if !preset_ov.is_empty() {
+            assets = assets.with_user_property_overrides(preset_ov);
+        }
+    }
+    let t0 = Instant::now();
+    let renderer = SceneRenderer::load_offscreen_for_viewport(&gpu, &assets, Some((width, height)))
+        .map_err(|e| e.to_string())?;
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let t1 = Instant::now();
+    if demo_audio {
+        let mut snap = AudioSpectrumSnapshot::SILENT;
+        for i in 0..64 {
+            let x = i as f32 / 63.0;
+            let wave = (0.85 * (-x * 1.4).exp() + 0.25 * (x * 14.0).sin().abs()).clamp(0.05, 1.0);
+            snap.left_64[i] = wave;
+            snap.right_64[i] = (wave * 0.92).clamp(0.05, 1.0);
+            snap.peak = snap.peak.max(wave);
+        }
+        renderer.set_audio_spectrum(snap);
+    }
+    if demo_media {
+        renderer.dispatch_media(&MediaMetadataSnapshot {
+            title: "Bohemian Rhapsody - Remastered 2011".to_string(),
+            artist: "Queen".to_string(),
+            sub_title: String::new(),
+            album_title: "A Night at the Opera".to_string(),
+            album_artist: "Queen".to_string(),
+            state: AudioMediaPlaybackState::Playing,
+        });
+        // Warm up fade-in scripts (e.g. `timerIn = 2.0s` + `fadeInDur = 0.5s`) before final capture.
+        let mut t = 0.0f32;
+        while t < time_sec {
+            let _ = renderer.render_to_rgba(&gpu, 64, 64, t, None);
+            t += 1.0 / 30.0;
+        }
+    }
+    if demo_click {
+        let _ = renderer.render_to_rgba(&gpu, 64, 64, 0.0, None);
+        renderer.dispatch_cursor_down(0.5, 0.5);
+        renderer.set_pointer_buttons(true, true);
+        let mut t = 1.0 / 30.0;
+        while t < time_sec {
+            let _ = renderer.render_to_rgba(&gpu, 64, 64, t, Some((0.5, 0.5)));
+            renderer.set_pointer_buttons(false, false);
+            t += 1.0 / 30.0;
+        }
+    }
+    let mut final_cursor = None;
+    if demo_pointer_move {
+        let steps = 18usize;
+        let dt = 1.0 / 30.0;
+        let start_t = (time_sec - (steps as f32) * dt).max(0.0);
+        for i in 0..steps {
+            let frac = i as f32 / (steps - 1) as f32;
+            let cx = 0.35 + 0.30 * frac;
+            let cy = 0.55;
+            if i == steps / 2 {
+                renderer.set_pointer_buttons(true, true);
+            } else {
+                renderer.set_pointer_buttons(false, false);
+            }
+            let _ = renderer.render_to_rgba(
+                &gpu,
+                width,
+                height,
+                start_t + i as f32 * dt,
+                Some((cx, cy)),
+            );
+            final_cursor = Some((cx, cy));
+        }
+    }
+    renderer
+        .render_to_png(&gpu, width, height, time_sec, final_cursor, &out_path)
+        .map_err(|e| e.to_string())?;
+    let render_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    let r = renderer.report();
+    println!("=== Scene Render Complete ===");
+    println!("Scene      : {}", scene_path.display());
+    println!(
+        "WE Assets  : {}",
+        assets.we_assets_dir().map_or_else(
+            || "(not found; using fallback shaders)".to_string(),
+            |p| p.display().to_string()
+        )
+    );
+    println!(
+        "GPU        : {} ({:?}, BC={})",
+        gpu.summary().name,
+        gpu.summary().backend,
+        gpu.supports_bc_compression()
+    );
+    println!("Ortho      : {}x{}", r.ortho_size.0, r.ortho_size.1);
+    println!("Output     : {} ({width}x{height})", out_path.display());
+    println!(
+        "Layers     : rendered={}, skipped={}",
+        r.rendered_layers,
+        r.skipped_layers.len()
+    );
+    for skip in &r.skipped_layers {
+        println!("  [skip] {skip}");
+    }
+    println!(
+        "Textures   : bc_direct={}, uncompressed={}",
+        r.bc_textures, r.uncompressed_textures
+    );
+    println!(
+        "Shaders    : we_translated={}, fallback={}",
+        r.we_shaders_compiled, r.fallback_shaders_used
+    );
+    println!(
+        "Effects    : loaded={}, passes={}, skipped={}",
+        r.effects_loaded,
+        r.effect_passes_compiled,
+        r.effects_skipped.len()
+    );
+    println!("Particles  : loaded={}", r.particles_loaded);
+    println!(
+        "Puppets    : loaded={}, models3d={}",
+        r.puppets_loaded, r.models_3d_loaded
+    );
+    println!(
+        "Text/Script: texts={}, scripts={}, uses_audio={}, uses_media={}",
+        r.texts_loaded,
+        r.scripts_loaded,
+        renderer.uses_audio(),
+        renderer.uses_media()
+    );
+    println!(
+        "Audio/Light: sounds={}, lights={}",
+        r.sounds_loaded, r.lights_loaded
+    );
+    for skip in &r.effects_skipped {
+        println!("  [effect-skip] {skip}");
+    }
+    println!("Timing     : load={load_ms:.1} ms, render+save={render_ms:.1} ms");
+    Ok(())
+}
+
+/// `frame-tools compare <ref.png> <cand.png> [--diff-out <diff.png>] [--min-ssim 0.98] [--min-psnr 30.0]`
+pub(crate) fn cmd_compare(args: &[String]) -> Result<(), String> {
+    let positionals: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    if positionals.len() < 2 {
+        return Err(
+            "Usage: frame-tools compare <ref.png> <cand.png> [--diff-out <diff.png>] [--min-ssim 0.98] [--min-psnr 30.0]"
+                .to_string(),
+        );
+    }
+    let ref_path = PathBuf::from(positionals[0]);
+    let cand_path = PathBuf::from(positionals[1]);
+    let diff_out = parse_str_flag(args, "--diff-out").map(PathBuf::from);
+    let min_ssim = parse_str_flag(args, "--min-ssim").and_then(|s| s.parse::<f64>().ok());
+    let min_psnr = parse_str_flag(args, "--min-psnr").and_then(|s| s.parse::<f64>().ok());
+
+    let rep =
+        compare_png_files(&ref_path, &cand_path, diff_out.as_deref()).map_err(|e| e.to_string())?;
+
+    println!("=== Visual Parity Compare ===");
+    println!("Reference  : {}", ref_path.display());
+    println!("Candidate  : {}", cand_path.display());
+    println!("Dimensions : {}x{}", rep.width, rep.height);
+    println!("PSNR       : {:.2} dB", rep.psnr_db);
+    println!("SSIM       : {:.6}", rep.ssim);
+    println!("MAE / RMSE : {:.3} / {:.3} (0..255)", rep.mae, rep.rmse);
+    println!(
+        "p99 / Max  : {} / {} (per-channel 0..255)",
+        rep.p99_channel_error, rep.max_channel_error
+    );
+    if let Some(out) = diff_out {
+        println!("Diff PNG   : {}", out.display());
+    }
+
+    if let Some(thresh) = min_ssim
+        && rep.ssim < thresh
+    {
+        return Err(format!("SSIM {:.6} below threshold {thresh:.6}", rep.ssim));
+    }
+    if let Some(thresh) = min_psnr
+        && rep.psnr_db < thresh
+    {
+        return Err(format!(
+            "PSNR {:.2} dB below threshold {thresh:.2} dB",
+            rep.psnr_db
+        ));
+    }
+    Ok(())
+}
+
+struct SceneRenderBundle {
+    // Field declaration order matters: drop surfaces & renderer before gpu!
+    surfaces: HashMap<String, SceneMonitorSurface>,
+    renderer: SceneRenderer,
+    gpu: GpuContext,
+}
+
+impl SceneRenderBundle {
+    fn build(
+        host: &DesktopHost,
+        gpu_cfg: GpuContextConfig,
+        scene_path: &Path,
+        we_assets: Option<&Path>,
+        preset_dir: Option<&Path>,
+    ) -> Result<Self, String> {
+        let instance = GpuContext::create_instance(gpu_cfg);
+        let first_win = host
+            .windows()
+            .first()
+            .ok_or_else(|| "no monitor windows created by DesktopHost".to_string())?;
+
+        // SAFETY: `surfaces` are always dropped before `DesktopHost` drops windows.
+        let first_surface = unsafe { GpuContext::create_surface_for_window(&instance, first_win) }
+            .map_err(|e| e.to_string())?;
+        let gpu =
+            GpuContext::new(instance, Some(&first_surface), gpu_cfg).map_err(|e| e.to_string())?;
+
+        let mut surfaces = HashMap::new();
+        let first_dev = first_win.monitor().device_name.clone();
+        let first_ms = SceneMonitorSurface::new(
+            &gpu,
+            first_surface,
+            first_win.monitor().bounds.width(),
+            first_win.monitor().bounds.height(),
+        )
+        .map_err(|e| e.to_string())?;
+        let target_format = first_ms.format();
+        surfaces.insert(first_dev.clone(), first_ms);
+
+        let mut max_w = first_win.monitor().bounds.width().max(1);
+        let mut max_h = first_win.monitor().bounds.height().max(1);
+        for win in host.windows().iter().skip(1) {
+            let dev = win.monitor().device_name.clone();
+            let mw = win.monitor().bounds.width().max(1);
+            let mh = win.monitor().bounds.height().max(1);
+            max_w = max_w.max(mw);
+            max_h = max_h.max(mh);
+            // SAFETY: `surfaces` are always dropped before `DesktopHost` drops windows.
+            let surf = unsafe { GpuContext::create_surface_for_window(gpu.instance(), win) }
+                .map_err(|e| e.to_string())?;
+            let ms = SceneMonitorSurface::new(&gpu, surf, mw, mh).map_err(|e| e.to_string())?;
+            surfaces.insert(dev, ms);
+        }
+
+        let mut assets =
+            SceneAssetSource::open(scene_path, we_assets).map_err(|e| e.to_string())?;
+        let mut quality = SceneQualityConfig::default();
+        let mut merged_overrides = std::collections::BTreeMap::new();
+        if let Some(pdir) = preset_dir
+            && let Ok(pproj) = frame_scene::WallpaperProject::load_from_dir(pdir)
+        {
+            merged_overrides.extend(pproj.preset_overrides());
+        }
+        if let Ok(settings) =
+            frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
+        {
+            quality = SceneQualityConfig::from_settings(&settings);
+            let disp = settings.display_override_for_path(preset_dir.unwrap_or(scene_path));
+            quality.alignment = SceneAlignment::parse(&disp.alignment);
+            merged_overrides.extend(settings.property_overrides_for_path(scene_path));
+            if let Some(pdir) = preset_dir {
+                merged_overrides.extend(settings.property_overrides_for_path(pdir));
+            }
+        }
+        if !merged_overrides.is_empty() {
+            assets = assets.with_user_property_overrides(merged_overrides);
+        }
+        let renderer = SceneRenderer::load_for_viewport_with_quality(
+            &gpu,
+            &assets,
+            target_format,
+            Some((max_w, max_h)),
+            quality,
+        )
+        .map_err(|e| e.to_string())?;
+        drop(assets);
+        renderer.run_script_gc();
+        trim_process_working_set();
+
+        Ok(Self {
+            surfaces,
+            renderer,
+            gpu,
+        })
+    }
+
+    fn sync_with_host(&mut self, host: &DesktopHost) -> Result<(), String> {
+        let active: HashMap<&str, (u32, u32)> = host
+            .windows()
+            .iter()
+            .map(|w| {
+                (
+                    w.monitor().device_name.as_str(),
+                    (w.monitor().bounds.width(), w.monitor().bounds.height()),
+                )
+            })
+            .collect();
+        self.surfaces
+            .retain(|name, _| active.contains_key(name.as_str()));
+
+        for win in host.windows() {
+            let name = win.monitor().device_name.as_str();
+            let w = win.monitor().bounds.width();
+            let h = win.monitor().bounds.height();
+            if let Some(ms) = self.surfaces.get_mut(name) {
+                ms.resize(&self.gpu, w, h);
+            } else {
+                // SAFETY: `surfaces` are always dropped before `DesktopHost` drops windows.
+                let surf =
+                    unsafe { GpuContext::create_surface_for_window(self.gpu.instance(), win) }
+                        .map_err(|e| e.to_string())?;
+                let ms =
+                    SceneMonitorSurface::new(&self.gpu, surf, w, h).map_err(|e| e.to_string())?;
+                self.surfaces.insert(name.to_string(), ms);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `frame-tools run-scene <scene-dir-or-pkg> [--fps 30] [--seconds N] [--we-assets <path>] [--synthetic] [--no-pause] [--high-perf] [--mute] [--volume 0..100]`
+pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
+    let scene_path = args
+        .first()
+        .filter(|a| !a.starts_with("--"))
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            "Usage: frame-tools run-scene <scene-dir-or-pkg> [--fps 30] [--seconds N] [--we-assets <path>] [--synthetic] [--no-pause] [--high-perf] [--mute] [--volume 0..100]"
+                .to_string()
+        })?;
+
+    let fps = parse_u64_flag(args, "--fps", 30).clamp(1, 240);
+    let max_seconds = parse_opt_u64_flag(args, "--seconds");
+    let synthetic = has_flag(args, "--synthetic");
+    let high_perf = has_flag(args, "--high-perf");
+    let no_pause = has_flag(args, "--no-pause") || synthetic;
+    let no_tray = has_flag(args, "--no-tray") || synthetic;
+    let mut muted = has_flag(args, "--mute") || synthetic;
+    let volume_pct = parse_u64_flag(args, "--volume", 100).min(100);
+    let we_assets = parse_str_flag(args, "--we-assets").map(PathBuf::from);
+    let preset_dir = parse_str_flag(args, "--preset-dir").map(PathBuf::from);
+
+    let dpi_status = enable_per_monitor_dpi_awareness();
+    let stop_flag = install_ctrlc_flag()?;
+
+    let saved_settings =
+        frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
+            .unwrap_or_default();
+    let playback_speed = parse_str_flag(args, "--speed")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or_else(|| {
+            saved_settings
+                .display_override_for_path(&scene_path)
+                .playback_speed
+        })
+        .clamp(0.25, 2.0);
+    let pause_policy = if no_pause {
+        PausePolicy::disabled()
+    } else {
+        crate::build_pause_policy(&saved_settings, FullscreenPauseScope::PerMonitor)
+    };
+
+    // Use lightweight per-frame `GetCursorPos` sampling instead of 1000 Hz `WM_INPUT`
+    // interrupts so moving the mouse or dragging windows never wakes the host thread early
+    // or causes uncapped FPS / GPU spikes.
+    let mut ready_event = parse_str_flag(args, "--ready-event").map(str::to_string);
+    let span_all = has_flag(args, "--span");
+    let host_cfg = DesktopHostConfig {
+        composition_hint: SurfaceCompositionHint::DirectCompositionChild,
+        pause_policy,
+        enable_raw_mouse_input: false,
+        synthetic_host: synthetic,
+        target_monitor: parse_str_flag(args, "--monitor").map(str::to_string),
+        start_hidden: ready_event.is_some(),
+        span_all_monitors: span_all,
+    };
+    let mut host = DesktopHost::new(host_cfg).map_err(|e| e.to_string())?;
+
+    let gpu_cfg = GpuContextConfig {
+        backend: GraphicsBackendPreference::default_for_platform(),
+        dx12_presentation: Dx12PresentationMode::DirectCompositionVisual,
+        power_profile: if high_perf {
+            GpuPowerProfile::HighPerformance
+        } else {
+            GpuPowerProfile::LowPower
+        },
+        allow_software_fallback: true,
+    };
+    let mut bundle = SceneRenderBundle::build(
+        &host,
+        gpu_cfg,
+        &scene_path,
+        we_assets.as_deref(),
+        preset_dir.as_deref(),
+    )?;
+    let rep = bundle.renderer.report();
+
+    println!("=== frame-rust Phase 4b Scene Runner ===");
+    println!("Scene        : {}", scene_path.display());
+    println!("DPI          : {dpi_status:?}");
+    println!("Host Mode    : {:?}", host.embed_target().mode);
+    println!(
+        "GPU          : {} ({:?}, format={:?}, BC={})",
+        bundle.gpu.summary().name,
+        bundle.gpu.summary().backend,
+        bundle.renderer.target_format(),
+        bundle.gpu.supports_bc_compression()
+    );
+    println!(
+        "Scene Stats  : ortho={}x{}, layers={} (skipped={}), effects={} ({} passes), particles={}, puppets={}, models3d={}, texts={}, scripts={}, sounds={}, lights={}, bc_tex={}, uncomp_tex={}, we_shaders={}",
+        rep.ortho_size.0,
+        rep.ortho_size.1,
+        rep.rendered_layers,
+        rep.skipped_layers.len(),
+        rep.effects_loaded,
+        rep.effect_passes_compiled,
+        rep.particles_loaded,
+        rep.puppets_loaded,
+        rep.models_3d_loaded,
+        rep.texts_loaded,
+        rep.scripts_loaded,
+        rep.sounds_loaded,
+        rep.lights_loaded,
+        rep.bc_textures,
+        rep.uncompressed_textures,
+        rep.we_shaders_compiled
+    );
+    println!(
+        "Target FPS   : {fps} | Monitors: {} | Audio: {} | Media(SMTC): {}",
+        bundle.surfaces.len(),
+        if muted {
+            "muted".to_string()
+        } else {
+            format!("{volume_pct}%")
+        },
+        bundle.renderer.uses_media()
+    );
+    println!("Press Ctrl-C to exit cleanly.");
+
+    let mut audio_capture = bundle
+        .renderer
+        .uses_audio()
+        .then(WasapiLoopbackCapture::start);
+    let mut smtc_monitor = bundle.renderer.uses_media().then(SmtcMediaMonitor::start);
+    let mut media_rev = 0u64;
+    let master_vol = (volume_pct as f32 / 100.0).clamp(0.0, 1.0);
+    let sound_specs = bundle.renderer.take_sound_specs();
+    // Skip spinning up the sound decoding/playback thread completely when managed by `frame-ui`
+    // (`--no-tray`) and muted/zero-volume — zero extra RAM and CPU.
+    let spawn_sound =
+        !synthetic && !sound_specs.is_empty() && !(no_tray && (muted || volume_pct == 0));
+    let mut sound_player = spawn_sound
+        .then(|| SceneSoundPlayer::start(sound_specs, if muted { 0.0 } else { master_vol }, muted));
+    let mut other_audio_mon =
+        (!synthetic && saved_settings.mute_on_other_audio && sound_player.is_some())
+            .then(OtherAudioMonitor::start);
+    let scene_label = scene_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Scene")
+        .to_string();
+    let mut tray = if !no_tray {
+        let mut t = SystemTrayIcon::new(&format!("frame-rust — {scene_label}")).ok();
+        if let Some(ref mut icon) = t {
+            icon.update_status(false, muted, &format!("frame-rust — {scene_label}"));
+        }
+        t
+    } else {
+        None
+    };
+    let mut manual_paused = false;
+    let start = Instant::now();
+    let mut sim_time_sec = 0.0f32;
+    let mut last_sim_tick: Option<Instant> = None;
+    let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
+    let pause_poll_interval = Duration::from_millis(500);
+    let mut last_pause_check = Instant::now();
+    let mut rendered_frames = 0u64;
+    let mut paused_ticks = 0u64;
+    let mut was_all_paused = false;
+    let mut static_frame_painted = false;
+    let mut priority_lowered = false;
+    let mut windows_revealed = ready_event.is_none();
+    let mut next_frame = Instant::now();
+    let mut prev_lbutton_down = false;
+    let mut prev_cursor_xy: Option<(i32, i32)> = None;
+    // Enable hardware-latched Raw Input button capture on-demand for interactive scenes
+    // (either SceneScript cursor handlers or `g_PointerState` shaders such as `cursorripple`).
+    if !synthetic && bundle.renderer.needs_pointer_buttons() {
+        let _ = host.enable_raw_mouse_input_now();
+    }
+    // Clear any latched primary-button state from before the wallpaper started.
+    let _ = frame_desktop_host::poll_left_mouse_button();
+    let _ = host.take_raw_left_button_events();
+
+    'run_loop: while !stop_flag.load(Ordering::Acquire) {
+        if let Some(limit) = max_seconds
+            && start.elapsed() >= Duration::from_secs(limit)
+        {
+            break;
+        }
+
+        // Wait cleanly until `next_frame` arrives, draining Win32 messages WITHOUT
+        // rendering early on spurious window/input messages (strictly enforces `--fps`).
+        let events = loop {
+            if stop_flag.load(Ordering::Acquire) {
+                break 'run_loop;
+            }
+            if let Some(limit) = max_seconds
+                && start.elapsed() >= Duration::from_secs(limit)
+            {
+                break 'run_loop;
+            }
+
+            if let Some(ref mut t) = tray {
+                for cmd in t.poll_commands() {
+                    match cmd {
+                        TrayCommand::OpenUi | TrayCommand::NextWallpaper => {}
+                        TrayCommand::TogglePause => {
+                            manual_paused = !manual_paused;
+                            t.update_status(
+                                manual_paused,
+                                muted,
+                                &format!(
+                                    "frame-rust — {scene_label}{}",
+                                    if manual_paused { " (Paused)" } else { "" }
+                                ),
+                            );
+                        }
+                        TrayCommand::ToggleMute => {
+                            muted = !muted;
+                            if let Some(ref mut sp) = sound_player {
+                                sp.set_master_volume(if muted { 0.0 } else { master_vol });
+                            }
+                            t.update_status(
+                                manual_paused,
+                                muted,
+                                &format!(
+                                    "frame-rust — {scene_label}{}",
+                                    if muted { " (Muted)" } else { "" }
+                                ),
+                            );
+                        }
+                        TrayCommand::Reload => {
+                            println!("Reloading scene wallpaper...");
+                            if let Some(ref mut sp) = sound_player {
+                                sp.stop();
+                            }
+                            drop(bundle);
+                            bundle = SceneRenderBundle::build(
+                                &host,
+                                gpu_cfg,
+                                &scene_path,
+                                we_assets.as_deref(),
+                                preset_dir.as_deref(),
+                            )?;
+                            let specs = bundle.renderer.take_sound_specs();
+                            sound_player = (!specs.is_empty()).then(|| {
+                                SceneSoundPlayer::start(
+                                    specs,
+                                    if muted { 0.0 } else { master_vol },
+                                    manual_paused,
+                                )
+                            });
+                            media_rev = 0;
+                            static_frame_painted = false;
+                        }
+                        TrayCommand::Exit => {
+                            stop_flag.store(true, Ordering::Release);
+                            break 'run_loop;
+                        }
+                    }
+                }
+            }
+
+            let now = Instant::now();
+            let check_pause = last_pause_check.elapsed() >= pause_poll_interval;
+            if check_pause {
+                last_pause_check = now;
+            }
+
+            let ev = host.poll_events(check_pause).map_err(|e| e.to_string())?;
+            if ev.quit_requested {
+                break 'run_loop;
+            }
+            if !ev.topology_diff.is_empty() || ev.explorer_reattached {
+                bundle.sync_with_host(&host)?;
+                static_frame_painted = false;
+            }
+            if bundle.gpu.is_device_lost() {
+                println!("GPU device lost detected; recreating scene GPU context...");
+                drop(bundle);
+                bundle = SceneRenderBundle::build(
+                    &host,
+                    gpu_cfg,
+                    &scene_path,
+                    we_assets.as_deref(),
+                    preset_dir.as_deref(),
+                )?;
+                // Sound player owns its decoded tracks independently; drop redundant reloaded bytes.
+                let _ = bundle.renderer.take_sound_specs();
+                static_frame_painted = false;
+            }
+            if manual_paused || ev.all_monitors_paused() {
+                if !windows_revealed {
+                    // Paint one initial frame even if another window is maximized so the
+                    // replacement wallpaper is already visible underneath before retiring the old worker.
+                    for win in host.windows() {
+                        let dev = &win.monitor().device_name;
+                        if let Some(surf) = bundle.surfaces.get(dev) {
+                            let _ =
+                                surf.render_scene_frame(&bundle.gpu, &bundle.renderer, 0.0, None);
+                        }
+                    }
+                    host.reveal_windows();
+                    windows_revealed = true;
+                }
+                if let Some(ev_name) = ready_event.take() {
+                    frame_desktop_host::signal_named_event(&ev_name);
+                }
+                if !priority_lowered {
+                    priority_lowered = true;
+                    frame_desktop_host::lower_process_priority_below_normal();
+                }
+                if !was_all_paused {
+                    was_all_paused = true;
+                    // Drain in-flight GPU work, pause WASAPI FFT, run QuickJS GC, and trim working
+                    // set once on pause transition so fullscreen games get maximum free CPU/RAM/VRAM.
+                    if let Some(ref audio) = audio_capture {
+                        audio.set_paused(true);
+                    }
+                    bundle.renderer.run_script_gc();
+                    bundle.gpu.wait_idle();
+                    trim_process_working_set();
+                }
+                if let Some(ref mut sp) = sound_player {
+                    sp.set_paused(true);
+                }
+                last_sim_tick = None;
+                paused_ticks += 1;
+                host.wait_for_events(500);
+                next_frame = Instant::now();
+                continue;
+            }
+            if was_all_paused {
+                was_all_paused = false;
+                static_frame_painted = false;
+                if let Some(ref audio) = audio_capture {
+                    audio.set_paused(false);
+                }
+            }
+            if static_frame_painted && bundle.renderer.is_strictly_static() {
+                if let Some(ref mut sp) = sound_player {
+                    let other_audio_active = other_audio_mon
+                        .as_ref()
+                        .is_some_and(OtherAudioMonitor::is_other_app_playing);
+                    let eff_muted = muted || ev.app_rule_mute || other_audio_active;
+                    sp.set_master_volume(if eff_muted { 0.0 } else { master_vol });
+                    sp.set_paused(eff_muted);
+                }
+                last_sim_tick = None;
+                host.wait_for_events(500);
+                next_frame = Instant::now();
+                continue;
+            }
+
+            if now >= next_frame {
+                break ev;
+            }
+            let wait_ms = (next_frame - now).as_millis().min(250) as u32;
+            if wait_ms > 0 {
+                host.wait_for_events(wait_ms);
+            } else {
+                std::thread::yield_now();
+            }
+        };
+
+        let other_audio_active = other_audio_mon
+            .as_ref()
+            .is_some_and(OtherAudioMonitor::is_other_app_playing);
+        let eff_muted = muted || events.app_rule_mute || other_audio_active;
+        if let Some(ref mut sp) = sound_player {
+            sp.set_master_volume(if eff_muted { 0.0 } else { master_vol });
+            sp.set_paused(eff_muted);
+        }
+        // Advance `next_frame` cleanly (drift-free, never bursts multiple catch-up frames).
+        let now = Instant::now();
+        next_frame = (next_frame + frame_interval).max(now);
+
+        if let Some(prev) = last_sim_tick {
+            let dt = now.duration_since(prev).as_secs_f32().clamp(0.0, 0.25);
+            sim_time_sec += dt * playback_speed;
+        }
+        last_sim_tick = Some(now);
+        let elapsed = sim_time_sec;
+        if let Some(ref audio) = audio_capture {
+            bundle.renderer.set_audio_spectrum(audio.snapshot());
+        }
+        if let Some(ref smtc) = smtc_monitor
+            && let Some(snap) = smtc.snapshot_if_changed(&mut media_rev)
+        {
+            bundle.renderer.dispatch_media(&snap);
+        }
+        let cursor = if bundle.renderer.needs_cursor_tracking() {
+            host.sample_cursor_now().cloned()
+        } else {
+            None
+        };
+        if bundle.renderer.needs_pointer_buttons() {
+            let (raw_downs, raw_ups) = host.take_raw_left_button_events();
+            let (lbutton_down, lbutton_pressed) = frame_desktop_host::poll_left_mouse_button();
+            if let Some(ref c) = cursor
+                && c.over_desktop
+            {
+                let triggered_down = raw_downs > 0
+                    || (lbutton_down && !prev_lbutton_down)
+                    || (!prev_lbutton_down && lbutton_pressed);
+                let triggered_up = raw_ups > 0 || (!lbutton_down && prev_lbutton_down);
+                bundle
+                    .renderer
+                    .set_pointer_buttons(lbutton_down, triggered_down);
+                if triggered_down {
+                    bundle
+                        .renderer
+                        .dispatch_cursor_down(c.normalized_xy.0, c.normalized_xy.1);
+                }
+                if prev_cursor_xy != Some(c.local_px) {
+                    bundle
+                        .renderer
+                        .dispatch_cursor_move(c.normalized_xy.0, c.normalized_xy.1);
+                    prev_cursor_xy = Some(c.local_px);
+                }
+                if triggered_up {
+                    bundle
+                        .renderer
+                        .dispatch_cursor_up(c.normalized_xy.0, c.normalized_xy.1);
+                }
+                prev_lbutton_down = lbutton_down;
+            } else {
+                bundle.renderer.set_pointer_buttons(false, false);
+                if !lbutton_down {
+                    prev_lbutton_down = false;
+                }
+            }
+        } else if let Some(ref c) = cursor
+            && c.over_desktop
+            && prev_cursor_xy != Some(c.local_px)
+        {
+            bundle
+                .renderer
+                .dispatch_cursor_move(c.normalized_xy.0, c.normalized_xy.1);
+            prev_cursor_xy = Some(c.local_px);
+        }
+        let mut any_rendered = false;
+        let mut all_rendered = !host.windows().is_empty();
+
+        for win in host.windows() {
+            let dev = &win.monitor().device_name;
+            if events.pause_states.get(dev).is_some_and(|r| r.is_paused()) {
+                all_rendered = false;
+                continue;
+            }
+            let cursor_norm = cursor.as_ref().and_then(|c| {
+                if c.monitor_device == *dev {
+                    Some(c.normalized_xy)
+                } else {
+                    None
+                }
+            });
+            if let Some(surf) = bundle.surfaces.get(dev) {
+                match surf.render_scene_frame(&bundle.gpu, &bundle.renderer, elapsed, cursor_norm) {
+                    Ok(()) => any_rendered = true,
+                    Err(err) => {
+                        all_rendered = false;
+                        eprintln!("Monitor {dev} render warning: {err}");
+                    }
+                }
+            } else {
+                all_rendered = false;
+            }
+        }
+        if any_rendered {
+            rendered_frames += 1;
+            if all_rendered && bundle.renderer.is_strictly_static() {
+                static_frame_painted = true;
+                bundle.gpu.wait_idle();
+                trim_process_working_set();
+            }
+            if rendered_frames == 1 {
+                if !windows_revealed {
+                    host.reveal_windows();
+                    windows_revealed = true;
+                }
+                if let Some(ev_name) = ready_event.take() {
+                    frame_desktop_host::signal_named_event(&ev_name);
+                }
+                if !priority_lowered {
+                    priority_lowered = true;
+                    frame_desktop_host::lower_process_priority_below_normal();
+                }
+            }
+        }
+        if let Some(ref mut sp) = sound_player {
+            for sfx_name in bundle.renderer.take_sound_triggers() {
+                sp.trigger_layer(&sfx_name);
+            }
+        }
+    }
+
+    if let Some(ref mut mon) = other_audio_mon {
+        mon.stop();
+    }
+    if let Some(ref mut sp) = sound_player {
+        sp.stop();
+    }
+    if let Some(ref mut smtc) = smtc_monitor {
+        smtc.stop();
+    }
+    if let Some(ref mut audio) = audio_capture {
+        audio.stop();
+    }
+    // Explicit teardown ordering: drop tray & wgpu surfaces/renderer/gpu BEFORE DesktopHost HWNDs.
+    drop(tray);
+    drop(bundle);
+    drop(host);
+
+    println!(
+        "Clean shutdown complete: rendered_frames={rendered_frames}, paused_ticks={paused_ticks}, elapsed={:.2}s",
+        start.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+fn parse_size_flag(args: &[String], flag: &str) -> Option<(u32, u32)> {
+    let raw = parse_str_flag(args, flag)?;
+    let (w, h) = raw.split_once('x').or_else(|| raw.split_once('X'))?;
+    let w = w.trim().parse::<u32>().ok()?;
+    let h = h.trim().parse::<u32>().ok()?;
+    (w > 0 && h > 0).then_some((w, h))
+}

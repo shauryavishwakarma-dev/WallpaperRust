@@ -1,0 +1,622 @@
+//! Phase 5 CLI subcommands:
+//! - `list-library`: discover Steam Workshop (`431960`), WE default presets, and custom wallpapers.
+//! - `show-config`: inspect persistent `%APPDATA%\frame-rust\settings.json`.
+//! - `run-app`: launch and embed an Application (`type: "application"`) wallpaper behind icons.
+//! - `run-wallpaper`: unified launcher that resolves a Workshop ID, title, folder, file, or
+//!   saved config assignment, dispatches Scene/Video/Web/Application automatically, and attaches
+//!   the native Windows system tray menu.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use frame_desktop_host::{
+    AppWallpaperConfig, DesktopHost, DesktopHostConfig, EmbeddedAppWallpaper, FullscreenPauseScope,
+    PausePolicy, SurfaceCompositionHint, SystemTrayIcon, TrayCommand,
+    enable_per_monitor_dpi_awareness,
+};
+use frame_scene::{AppSettings, WallpaperProject, WallpaperType, scan_wallpaper_library};
+
+use crate::{
+    cmd_run_video, has_flag, install_ctrlc_flag, live2d, parse_opt_u64_flag, parse_str_flag,
+    phase3, phase4b,
+};
+
+/// `frame-tools list-library [--extra-dir <path>] [--type scene|video|web|application]`
+pub(crate) fn cmd_list_library(args: &[String]) -> Result<(), String> {
+    let settings = AppSettings::load_or_default(&AppSettings::default_path())?;
+    let mut extra_dirs = settings.extra_library_dirs.clone();
+    if let Some(extra) = parse_str_flag(args, "--extra-dir") {
+        extra_dirs.push(PathBuf::from(extra));
+    }
+    let we_override = parse_str_flag(args, "--we-assets")
+        .map(PathBuf::from)
+        .or(settings.we_assets_override);
+    let type_filter = parse_str_flag(args, "--type").map(str::to_ascii_lowercase);
+
+    let scan = scan_wallpaper_library(&extra_dirs, we_override.as_deref());
+
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    let filtered: Vec<_> = scan
+        .entries
+        .iter()
+        .filter(|e| match type_filter.as_deref() {
+            Some(f) => e.type_label().eq_ignore_ascii_case(f),
+            None => true,
+        })
+        .collect();
+    for e in &filtered {
+        *counts.entry(e.type_label()).or_insert(0) += 1;
+    }
+
+    println!("=== frame-rust Wallpaper Library ===");
+    println!("Scanned roots ({}):", scan.scanned_roots.len());
+    for root in &scan.scanned_roots {
+        println!("  - {}", root.display());
+    }
+    println!(
+        "Wallpapers: {} total (Scene={}, Video={}, Web={}, Application={})",
+        filtered.len(),
+        counts.get("Scene").copied().unwrap_or(0),
+        counts.get("Video").copied().unwrap_or(0),
+        counts.get("Web").copied().unwrap_or(0),
+        counts.get("Application").copied().unwrap_or(0),
+    );
+    println!();
+    println!(
+        "{:<14} {:<11} {:<10} {:<6} {:<5} {:<5} Title",
+        "ID", "Type", "Source", "Audio", "Media", "Prev"
+    );
+    println!("{}", "-".repeat(86));
+    for e in &filtered {
+        println!(
+            "{:<14} {:<11} {:<10} {:<6} {:<5} {:<5} {}",
+            truncate_str(&e.id, 14),
+            truncate_str(e.type_label(), 11),
+            e.source.label(),
+            if e.project.general.supportsaudioprocessing {
+                "yes"
+            } else {
+                "-"
+            },
+            if e.project.general.supportsmultimedia {
+                "yes"
+            } else {
+                "-"
+            },
+            if e.preview_path.is_some() { "yes" } else { "-" },
+            e.title
+        );
+    }
+    if !scan.warnings.is_empty() {
+        println!("\nWarnings ({}):", scan.warnings.len());
+        for w in &scan.warnings {
+            println!("  [warn] {w}");
+        }
+    }
+    Ok(())
+}
+
+/// `frame-tools show-config [--config <path>]`
+pub(crate) fn cmd_show_config(args: &[String]) -> Result<(), String> {
+    let path = parse_str_flag(args, "--config")
+        .map(PathBuf::from)
+        .unwrap_or_else(AppSettings::default_path);
+    let exists = path.is_file();
+    let settings = AppSettings::load_or_default(&path)?;
+    let pretty = settings.to_pretty_json()?;
+    println!("Config path: {} (exists={exists})", path.display());
+    println!("{pretty}");
+    Ok(())
+}
+
+/// `frame-tools run-app <app-dir-or-exe> [--seconds N] [--synthetic] [--no-pause] [--no-tray]`
+pub(crate) fn cmd_run_app(args: &[String]) -> Result<(), String> {
+    let input = args
+        .first()
+        .filter(|a| !a.starts_with("--"))
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            "Usage: frame-tools run-app <app-dir-or-exe> [--seconds N] [--synthetic] [--no-pause] [--no-tray]"
+                .to_string()
+        })?;
+
+    let (exe_path, working_dir, title) = resolve_app_input(&input)?;
+    let max_seconds = parse_opt_u64_flag(args, "--seconds");
+    let synthetic = has_flag(args, "--synthetic");
+    let no_pause = has_flag(args, "--no-pause") || synthetic;
+    let no_tray = has_flag(args, "--no-tray") || synthetic;
+
+    let dpi_status = enable_per_monitor_dpi_awareness();
+    let stop_flag = install_ctrlc_flag()?;
+
+    let saved_settings =
+        AppSettings::load_or_default(&AppSettings::default_path()).unwrap_or_default();
+    let pause_policy = if no_pause {
+        PausePolicy::disabled()
+    } else {
+        crate::build_pause_policy(&saved_settings, FullscreenPauseScope::PerMonitor)
+    };
+
+    let mut host = DesktopHost::new(DesktopHostConfig {
+        composition_hint: SurfaceCompositionHint::LayeredChild,
+        pause_policy,
+        enable_raw_mouse_input: false,
+        synthetic_host: synthetic,
+        target_monitor: parse_str_flag(args, "--monitor").map(str::to_string),
+        ..DesktopHostConfig::default()
+    })
+    .map_err(|e| e.to_string())?;
+
+    let first_win = host
+        .windows()
+        .first()
+        .ok_or_else(|| "no monitor windows created by DesktopHost".to_string())?;
+    let monitor_dev = first_win.monitor().device_name.clone();
+
+    let mut app_cfg = AppWallpaperConfig::new(exe_path.clone());
+    app_cfg.working_dir = Some(working_dir);
+    let mut embedded =
+        EmbeddedAppWallpaper::launch_into(first_win, &app_cfg).map_err(|e| e.to_string())?;
+
+    let mut tray = if !no_tray {
+        SystemTrayIcon::new(&format!("frame-rust — {title}")).ok()
+    } else {
+        None
+    };
+
+    println!("=== frame-rust Phase 5 Application Wallpaper Runner ===");
+    println!("Title        : {title}");
+    println!("Executable   : {}", exe_path.display());
+    println!(
+        "Child PID    : {} (HWND=0x{:X})",
+        embedded.pid(),
+        embedded.child_hwnd_isize()
+    );
+    println!("DPI          : {dpi_status:?}");
+    println!("Host Mode    : {:?}", host.embed_target().mode);
+    println!("Monitor      : {monitor_dev}");
+    println!("System Tray  : {}", tray.is_some());
+    println!("Press Ctrl-C or right-click the tray icon -> Exit to stop cleanly.");
+
+    let ready_event = parse_str_flag(args, "--ready-event");
+    if let Some(ev) = ready_event {
+        frame_desktop_host::signal_named_event(ev);
+    }
+    frame_desktop_host::lower_process_priority_below_normal();
+    frame_desktop_host::trim_process_working_set();
+
+    let start = Instant::now();
+    let pause_poll_interval = Duration::from_millis(500);
+    let mut last_pause_check = Instant::now();
+    let mut manual_paused = false;
+    let mut was_paused = false;
+
+    while !stop_flag.load(Ordering::Acquire) {
+        if let Some(limit) = max_seconds
+            && start.elapsed() >= Duration::from_secs(limit)
+        {
+            break;
+        }
+
+        if let Some(ref mut t) = tray {
+            for cmd in t.poll_commands() {
+                match cmd {
+                    TrayCommand::OpenUi | TrayCommand::NextWallpaper => {}
+                    TrayCommand::TogglePause => {
+                        manual_paused = !manual_paused;
+                        t.update_status(
+                            manual_paused,
+                            false,
+                            &format!(
+                                "frame-rust — {title}{}",
+                                if manual_paused { " (Paused)" } else { "" }
+                            ),
+                        );
+                    }
+                    TrayCommand::ToggleMute => {}
+                    TrayCommand::Reload => {
+                        println!("Reloading application wallpaper...");
+                        drop(embedded);
+                        let win = host
+                            .windows()
+                            .first()
+                            .ok_or_else(|| "monitor window unavailable on reload".to_string())?;
+                        embedded = EmbeddedAppWallpaper::launch_into(win, &app_cfg)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    TrayCommand::Exit => {
+                        stop_flag.store(true, Ordering::Release);
+                    }
+                }
+            }
+        }
+
+        if !embedded.is_alive() {
+            println!("Embedded application exited on its own.");
+            break;
+        }
+
+        let check_pause = last_pause_check.elapsed() >= pause_poll_interval;
+        if check_pause {
+            last_pause_check = Instant::now();
+        }
+        let ev = host.poll_events(check_pause).map_err(|e| e.to_string())?;
+        if ev.quit_requested {
+            break;
+        }
+        if !ev.topology_diff.is_empty()
+            && let Some(win) = host
+                .windows()
+                .iter()
+                .find(|w| w.monitor().device_name == monitor_dev)
+                .or_else(|| host.windows().first())
+        {
+            embedded.resize(win.monitor().bounds.width(), win.monitor().bounds.height());
+        }
+
+        let auto_paused = ev
+            .pause_states
+            .get(&monitor_dev)
+            .is_some_and(|r| r.is_paused());
+        let is_paused = manual_paused || auto_paused;
+        embedded.set_paused(is_paused);
+        if is_paused && !was_paused {
+            was_paused = true;
+            frame_desktop_host::trim_process_working_set();
+        } else if !is_paused {
+            was_paused = false;
+        }
+
+        host.wait_for_events(500);
+    }
+
+    // Strict drop order: terminate embedded app & remove tray icon BEFORE destroying host HWNDs.
+    drop(embedded);
+    drop(tray);
+    drop(host);
+    println!(
+        "Clean application wallpaper shutdown complete ({:.2}s).",
+        start.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+/// `frame-tools run-wallpaper [id-or-title-or-path] [--fps N] [--volume 0..100] [--mute] [--save] [--no-tray] [--seconds N]`
+pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
+    let config_path = parse_str_flag(args, "--config")
+        .map(PathBuf::from)
+        .unwrap_or_else(AppSettings::default_path);
+    let mut settings = AppSettings::load_or_default(&config_path)?;
+
+    let query = args.first().filter(|a| !a.starts_with("--")).cloned();
+    let flag_args: &[String] = if query.is_some() { &args[1..] } else { args };
+
+    let default_mon = settings.resolved_default_monitor().to_string();
+    let explicit_mon = parse_str_flag(flag_args, "--monitor").map(str::to_string);
+    let effective_mon = explicit_mon.clone().unwrap_or_else(|| default_mon.clone());
+
+    let resolved_path = match query {
+        Some(q) => resolve_wallpaper_query(&q, &settings)?,
+        None => settings
+            .assignment_for_monitor(&effective_mon)
+            .or_else(|| settings.monitors.values().next())
+            .map(|a| a.wallpaper_path.clone())
+            .ok_or_else(|| {
+                "No wallpaper specified and no saved wallpaper in settings.json.\n\
+                 Run `frame-tools list-library` or pass a Workshop ID / folder path (e.g. `frame-tools run-wallpaper 3085606089 --save`)."
+                    .to_string()
+            })?,
+    };
+
+    // If the resolved directory is a Wallpaper Engine preset (`"type": "preset"` or `"dependency"`
+    // + `"preset": { ... }`), follow it to the target wallpaper directory while keeping the preset
+    // directory so its property overrides are applied on top of the base wallpaper.
+    let (resolved_path, wp_type, preset_dir) = resolve_preset_and_type(&resolved_path, &settings)?;
+
+    // Merge CLI flags over persistent settings.
+    let fps = parse_opt_u64_flag(flag_args, "--fps")
+        .map(|v| v.clamp(1, 240) as u32)
+        .unwrap_or(settings.target_fps);
+    let volume = parse_opt_u64_flag(flag_args, "--volume")
+        .map(|v| v.min(100) as u8)
+        .unwrap_or(settings.master_volume);
+    let muted = if has_flag(flag_args, "--mute") {
+        true
+    } else if has_flag(flag_args, "--unmute") {
+        false
+    } else {
+        settings.muted
+    };
+    let high_perf = has_flag(flag_args, "--high-perf") || settings.high_perf_gpu;
+
+    if has_flag(flag_args, "--save") {
+        settings.target_fps = fps;
+        settings.master_volume = volume;
+        settings.muted = muted;
+        settings.high_perf_gpu = high_perf;
+        settings.set_monitor_wallpaper(effective_mon.clone(), resolved_path.clone());
+        settings.save(&config_path)?;
+        println!(
+            "Saved wallpaper assignment `{}` to `{}`.",
+            resolved_path.display(),
+            config_path.display()
+        );
+    }
+
+    // Build forwarded argument list for the specialized runner.
+    let display_ov = settings.display_override_for_path(&resolved_path);
+    let mut fwd = vec![resolved_path.to_string_lossy().into_owned()];
+    if explicit_mon.is_none()
+        && !has_flag(flag_args, "--span")
+        && settings.display_mode != "span"
+        && default_mon != "default"
+    {
+        fwd.push("--monitor".into());
+        fwd.push(default_mon);
+    }
+    match wp_type {
+        WallpaperType::Scene => {
+            fwd.push("--fps".into());
+            fwd.push(fps.to_string());
+            fwd.push("--volume".into());
+            fwd.push(volume.to_string());
+            fwd.push("--speed".into());
+            fwd.push(format!("{:.2}", display_ov.playback_speed));
+            if muted {
+                fwd.push("--mute".into());
+            }
+            if high_perf {
+                fwd.push("--high-perf".into());
+            }
+            if let Some(we) = parse_str_flag(flag_args, "--we-assets")
+                .map(str::to_string)
+                .or_else(|| {
+                    settings
+                        .we_assets_override
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned())
+                })
+            {
+                fwd.push("--we-assets".into());
+                fwd.push(we);
+            }
+            if let Some(ref pdir) = preset_dir {
+                fwd.push("--preset-dir".into());
+                fwd.push(pdir.to_string_lossy().into_owned());
+            }
+            forward_common_flags(flag_args, &mut fwd);
+            phase4b::cmd_run_scene(&fwd)
+        }
+        WallpaperType::Video => {
+            fwd.push("--volume".into());
+            fwd.push(volume.to_string());
+            fwd.push("--scale".into());
+            fwd.push(display_ov.alignment.clone());
+            fwd.push("--speed".into());
+            fwd.push(format!("{:.2}", display_ov.playback_speed));
+            if !muted && volume > 0 {
+                fwd.push("--unmute".into());
+            }
+            forward_common_flags(flag_args, &mut fwd);
+            cmd_run_video(&fwd)
+        }
+        WallpaperType::Web => {
+            fwd.push("--fps".into());
+            fwd.push(fps.to_string());
+            if muted || volume == 0 {
+                fwd.push("--mute".into());
+            }
+            if let Some(ref pdir) = preset_dir {
+                fwd.push("--preset-dir".into());
+                fwd.push(pdir.to_string_lossy().into_owned());
+            }
+            forward_common_flags(flag_args, &mut fwd);
+            phase3::cmd_run_web(&fwd)
+        }
+        WallpaperType::Application => {
+            forward_common_flags(flag_args, &mut fwd);
+            cmd_run_app(&fwd)
+        }
+        WallpaperType::Live2D => {
+            fwd.push("--fps".into());
+            fwd.push(fps.to_string());
+            fwd.push("--speed".into());
+            fwd.push(format!("{:.2}", display_ov.playback_speed));
+            if high_perf {
+                fwd.push("--high-perf".into());
+            }
+            forward_common_flags(flag_args, &mut fwd);
+            live2d::cmd_run_live2d(&fwd)
+        }
+        other => Err(format!(
+            "unsupported wallpaper type `{other:?}` for `{}`",
+            resolved_path.display()
+        )),
+    }
+}
+
+fn forward_common_flags(src: &[String], dst: &mut Vec<String>) {
+    if let Some(secs) = parse_opt_u64_flag(src, "--seconds") {
+        dst.push("--seconds".into());
+        dst.push(secs.to_string());
+    }
+    if let Some(mon) = parse_str_flag(src, "--monitor") {
+        dst.push("--monitor".into());
+        dst.push(mon.to_string());
+    }
+    if let Some(ev) = parse_str_flag(src, "--ready-event") {
+        dst.push("--ready-event".into());
+        dst.push(ev.to_string());
+    }
+    for flag in [
+        "--synthetic",
+        "--no-pause",
+        "--no-tray",
+        "--devtools",
+        "--span",
+    ] {
+        if has_flag(src, flag) {
+            dst.push(flag.into());
+        }
+    }
+}
+
+fn resolve_wallpaper_query(query: &str, settings: &AppSettings) -> Result<PathBuf, String> {
+    let direct = PathBuf::from(query);
+    if direct.exists() {
+        return Ok(direct);
+    }
+    let scan = scan_wallpaper_library(
+        &settings.extra_library_dirs,
+        settings.we_assets_override.as_deref(),
+    );
+    if let Some(entry) = scan.find_by_id_or_title(query) {
+        return Ok(entry.dir.clone());
+    }
+    Err(format!(
+        "wallpaper `{query}` not found on disk or in library (scanned {} wallpapers across {} root(s))",
+        scan.entries.len(),
+        scan.scanned_roots.len()
+    ))
+}
+
+fn resolve_preset_and_type(
+    path: &Path,
+    settings: &AppSettings,
+) -> Result<(PathBuf, WallpaperType, Option<PathBuf>), String> {
+    let ty = detect_wallpaper_type(path)?;
+    if ty != WallpaperType::Preset || !path.is_dir() {
+        return Ok((path.to_path_buf(), ty, None));
+    }
+    if let Ok(proj) = WallpaperProject::load_from_dir(path) {
+        let target_hint = proj
+            .preset_target()
+            .or_else(|| (!proj.file.trim().is_empty()).then_some(proj.file.as_str()));
+        if let Some(hint) = target_hint {
+            let trimmed = hint.trim();
+            let direct = PathBuf::from(trimmed);
+            if direct.exists() {
+                let target_dir = if direct.is_file() {
+                    direct.parent().unwrap_or(&direct).to_path_buf()
+                } else {
+                    direct
+                };
+                if let Ok(t) = detect_wallpaper_type(&target_dir)
+                    && t != WallpaperType::Preset
+                {
+                    return Ok((target_dir, t, Some(path.to_path_buf())));
+                }
+            }
+            // Try matching a workshop ID or relative sibling directory inside workshop/431960.
+            let candidate_id = Path::new(trimmed)
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or(trimmed);
+            if let Ok(resolved) = resolve_wallpaper_query(candidate_id, settings)
+                && resolved != path
+                && let Ok(t) = detect_wallpaper_type(&resolved)
+                && t != WallpaperType::Preset
+            {
+                return Ok((resolved, t, Some(path.to_path_buf())));
+            }
+        }
+    }
+    // Fallback: inspect files directly inside the preset directory itself.
+    if let Some(inferred) = WallpaperProject::load_or_infer_from_dir(path) {
+        let inferred_ty = inferred.wallpaper_type();
+        if !matches!(inferred_ty, WallpaperType::Preset | WallpaperType::Other(_)) {
+            return Ok((path.to_path_buf(), inferred_ty, None));
+        }
+    }
+    Err(format!(
+        "preset wallpaper `{}` references a base wallpaper that is not installed locally",
+        path.display()
+    ))
+}
+
+fn detect_wallpaper_type(path: &Path) -> Result<WallpaperType, String> {
+    if path.is_dir() {
+        if let Some(proj) = WallpaperProject::load_or_infer_from_dir(path) {
+            let ty = proj.wallpaper_type();
+            if !matches!(ty, WallpaperType::Other(_)) {
+                return Ok(ty);
+            }
+        }
+        return Err(format!(
+            "cannot detect wallpaper type in directory `{}` (no scene/web/video/application files found)",
+            path.display()
+        ));
+    }
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".model3.json"))
+    {
+        return Ok(WallpaperType::Live2D);
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "pkg" | "json" => Ok(WallpaperType::Scene),
+        "mp4" | "mkv" | "webm" | "mov" | "avi" | "gif" | "png" | "jpg" | "jpeg" | "webp"
+        | "bmp" => Ok(WallpaperType::Video),
+        "html" | "htm" => Ok(WallpaperType::Web),
+        "exe" => Ok(WallpaperType::Application),
+        _ => Err(format!(
+            "cannot infer wallpaper type from file extension `{}`",
+            path.display()
+        )),
+    }
+}
+
+fn resolve_app_input(input: &Path) -> Result<(PathBuf, PathBuf, String), String> {
+    if input.is_dir() {
+        let proj = WallpaperProject::load_from_dir(input).map_err(|e| e.to_string())?;
+        if !proj.raw_type.is_empty() && proj.wallpaper_type() != WallpaperType::Application {
+            return Err(format!(
+                "`{}` has project type `{}` (expected `application`)",
+                input.display(),
+                proj.raw_type
+            ));
+        }
+        let exe = proj.resolve_entry_path(input).map_err(|e| e.to_string())?;
+        let title = if proj.title.trim().is_empty() {
+            exe.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Application")
+                .to_string()
+        } else {
+            proj.title
+        };
+        Ok((exe, input.to_path_buf(), title))
+    } else {
+        let wd = input
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let title = input
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Application")
+            .to_string();
+        Ok((input.to_path_buf(), wd, title))
+    }
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}

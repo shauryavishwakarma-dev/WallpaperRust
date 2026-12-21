@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 390" width="880" height="390" role="img" aria-labelledby="title desc">
+  <title id="title">frame-rust vs Wallpaper Engine Memory Footprint</title>
+  <desc id="desc">Measured Working Set and Private Commit memory in megabytes on Windows 11 Build 26200 (Ryzen 9 8945H, Radeon 780M iGPU, 1080p at 30 FPS).</desc>
+  <defs>
+    <style>
+      .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1; }
+      .title { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 16px; font-weight: 600; }
+      .sub { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; }
+      .label { fill: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12.5px; font-weight: 500; }
+      .label-muted { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11px; }
+      .val { fill: #f0f6fc; font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; font-weight: 600; }
+      .val-sub { fill: #8b949e; font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-size: 11px; }
+      .badge-txt { fill: #3fb950; font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-size: 11px; font-weight: 600; }
+      .grid { stroke: #21262d; stroke-width: 1; stroke-dasharray: 3 3; }
+      .axis { fill: #6e7681; font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-size: 10.5px; }
+      .legend { fill: #c9d1d9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; }
+      .bar-we-ws { fill: #6e7681; }
+      .bar-we-priv { fill: #30363d; }
+      .bar-fr-ws { fill: #e07a47; }
+      .bar-fr-priv { fill: #3d2c26; stroke: #8a4b2d; stroke-width: 1; }
+      .bar-ui-ws { fill: #3fb950; }
+      .bar-ui-priv { fill: #193624; stroke: #2ea043; stroke-width: 1; }
+    </style>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="879" height="389" rx="10" class="bg" />
+
+  <!-- Header -->
+  <text x="24" y="34" class="title">Memory Footprint: frame-rust vs Wallpaper Engine</text>
+  <text x="24" y="53" class="sub">Working Set RAM (solid) and Private Commit (muted) in MB · Lower is better · 1920×1080 @ 30 FPS</text>
+
+  <!-- Legend -->
+  <rect x="526" y="23" width="12" height="10" rx="2" class="bar-fr-ws" />
+  <text x="543" y="32" class="legend">frame-rust WS</text>
+  <rect x="642" y="23" width="12" height="10" rx="2" class="bar-fr-priv" />
+  <text x="659" y="32" class="legend">Private Commit</text>
+  <rect x="762" y="23" width="12" height="10" rx="2" class="bar-we-ws" />
+  <text x="779" y="32" class="legend">WE Baseline</text>
+
+  <!-- Vertical Grid (Plot x=255..765, width=510px -> max=320 MB => 1.59375 px/MB) -->
+  <line x1="255" y1="74" x2="255" y2="338" stroke="#30363d" stroke-width="1" />
+  <line x1="382.5" y1="74" x2="382.5" y2="338" class="grid" />
+  <line x1="510" y1="74" x2="510" y2="338" class="grid" />
+  <line x1="637.5" y1="74" x2="637.5" y2="338" class="grid" />
+  <line x1="765" y1="74" x2="765" y2="338" class="grid" />
+
+  <!-- Axis ticks -->
+  <text x="255" y="354" text-anchor="middle" class="axis">0 MB</text>
+  <text x="382.5" y="354" text-anchor="middle" class="axis">80 MB</text>
+  <text x="510" y="354" text-anchor="middle" class="axis">160 MB</text>
+  <text x="637.5" y="354" text-anchor="middle" class="axis">240 MB</text>
+  <text x="765" y="354" text-anchor="middle" class="axis">320 MB</text>
+
+  <!-- Row 1: Wallpaper Engine Baseline (WS=202.3 -> 322.4px, Priv=308.6 -> 491.8px) -->
+  <text x="24" y="96" class="label">Wallpaper Engine (wallpaper64)</text>
+  <text x="24" y="111" class="label-muted">Baseline · Stray Feline (3085606089)</text>
+  <rect x="255" y="84" width="322.4" height="12" rx="3" class="bar-we-ws" />
+  <text x="584" y="94" class="val">202.3 MB</text>
+  <rect x="255" y="100" width="491.8" height="10" rx="3" class="bar-we-priv" />
+  <text x="753" y="109" class="val-sub">308.6 MB</text>
+
+  <!-- Row 2: frame-rust Stray Feline (WS=44.9 -> 71.6px, Priv=226.0 -> 360.2px) -->
+  <text x="24" y="140" class="label">frame-rust · Stray Feline</text>
+  <text x="24" y="155" class="label-muted">9 effects (15 passes), 21-bone puppet, FFT</text>
+  <rect x="255" y="128" width="71.6" height="12" rx="3" class="bar-fr-ws" />
+  <text x="334" y="138" class="val">44.9 MB</text>
+  <text x="396" y="138" class="badge-txt">-78% WS</text>
+  <rect x="255" y="144" width="360.2" height="10" rx="3" class="bar-fr-priv" />
+  <text x="622" y="153" class="val-sub">226.0 MB (-27%)</text>
+
+  <!-- Row 3: frame-rust LoFi Cabin (WS=36.7 -> 58.5px, Priv=242.0 -> 385.7px) -->
+  <text x="24" y="184" class="label">frame-rust · LoFi Cabin</text>
+  <text x="24" y="199" class="label-muted">27 effects, live clock, MP3 audio</text>
+  <rect x="255" y="172" width="58.5" height="12" rx="3" class="bar-fr-ws" />
+  <text x="321" y="182" class="val">36.7 MB</text>
+  <text x="383" y="182" class="badge-txt">-82% WS</text>
+  <rect x="255" y="188" width="385.7" height="10" rx="3" class="bar-fr-priv" />
+  <text x="648" y="197" class="val-sub">242.0 MB</text>
+
+  <!-- Row 4: frame-rust Cat on Roof 3D (WS=31.4 -> 50.0px, Priv=169.8 -> 270.6px) -->
+  <text x="24" y="228" class="label">frame-rust · Cat on Roof (3D)</text>
+  <text x="24" y="243" class="label-muted">4× 3D .mdl meshes, Depth32Float, PBR</text>
+  <rect x="255" y="216" width="50.0" height="12" rx="3" class="bar-fr-ws" />
+  <text x="312" y="226" class="val">31.4 MB</text>
+  <text x="374" y="226" class="badge-txt">-84% WS</text>
+  <rect x="255" y="232" width="270.6" height="10" rx="3" class="bar-fr-priv" />
+  <text x="533" y="241" class="val-sub">169.8 MB</text>
+
+  <!-- Row 5: frame-rust Forest (WS=18.3 -> 29.2px, Priv=145.2 -> 231.4px) -->
+  <text x="24" y="272" class="label">frame-rust · Early Morning Forest</text>
+  <text x="24" y="287" class="label-muted">11 particle systems, zero audio/script</text>
+  <rect x="255" y="260" width="29.2" height="12" rx="3" class="bar-fr-ws" />
+  <text x="291" y="270" class="val">18.3 MB</text>
+  <text x="353" y="270" class="badge-txt">-91% WS</text>
+  <rect x="255" y="276" width="231.4" height="10" rx="3" class="bar-fr-priv" />
+  <text x="494" y="285" class="val-sub">145.2 MB</text>
+
+  <!-- Row 6: frame-ui Tray Idle (WS=10.7 -> 17.1px, Priv=2.0 -> 4.0px min visible) -->
+  <text x="24" y="316" class="label">frame-ui.exe (Closed to Tray)</text>
+  <text x="24" y="331" class="label-muted">WebView2 torn down · 0 MB browser RAM</text>
+  <rect x="255" y="304" width="17.1" height="12" rx="3" class="bar-ui-ws" />
+  <text x="279" y="314" class="val">10.7 MB WS</text>
+  <rect x="255" y="320" width="4.5" height="10" rx="2" class="bar-ui-priv" />
+  <text x="267" y="329" class="badge-txt">2.0 MB Private</text>
+
+  <!-- Footer -->
+  <text x="24" y="376" class="label-muted">Measured on Windows 11 Pro Build 26200 · AMD Ryzen 9 8945H · AMD Radeon 780M iGPU (DX12 DirectComposition, LowPower)</text>
+</svg>

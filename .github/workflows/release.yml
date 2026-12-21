@@ -1,0 +1,120 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  linux-release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+            libwayland-dev libx11-dev libdbus-1-dev libvulkan-dev pkg-config \
+            libmpv2 dpkg-dev rpm desktop-file-utils fuse libfuse2t64
+      - name: Build .deb package
+        run: bash packaging/build-deb.sh
+      - name: Build .tar.gz archive
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          STAGE="dist/frame-rust-${VERSION}-linux-x86_64"
+          mkdir -p "$STAGE/usr/bin" "$STAGE/usr/share/applications" "$STAGE/etc/xdg/autostart" \
+                   "$STAGE/usr/share/icons/hicolor/256x256/apps" \
+                   "$STAGE/usr/share/gnome-shell/extensions/frame-rust@aliumutidiz.github.io"
+          cp target/release/frame-ui target/release/frame-tools "$STAGE/usr/bin/"
+          cp packaging/frame-rust.desktop "$STAGE/usr/share/applications/"
+          cp packaging/frame-rust-autostart.desktop "$STAGE/etc/xdg/autostart/frame-rust.desktop"
+          cp packaging/frame-rust.png "$STAGE/usr/share/icons/hicolor/256x256/apps/frame-rust.png"
+          cp extensions/gnome-shell/metadata.json extensions/gnome-shell/extension.js \
+             "$STAGE/usr/share/gnome-shell/extensions/frame-rust@aliumutidiz.github.io/"
+          tar -C dist -czf "dist/frame-rust-${VERSION}-linux-x86_64.tar.gz" "$(basename "$STAGE")"
+      - name: Build AppImage
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          APPDIR="dist/frame-rust.AppDir"
+          mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/256x256/apps"
+          cp target/release/frame-ui target/release/frame-tools "$APPDIR/usr/bin/"
+          cp packaging/frame-rust.desktop "$APPDIR/frame-rust.desktop"
+          cp packaging/frame-rust.png "$APPDIR/frame-rust.png"
+          ln -sf usr/bin/frame-ui "$APPDIR/AppRun"
+          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          ARCH=x86_64 ./appimagetool --appimage-extract-and-run "$APPDIR" "dist/frame-rust-${VERSION}-x86_64.AppImage"
+      - name: Build .rpm package
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          curl -fsSL https://github.com/goreleaser/nfpm/releases/download/v2.41.1/nfpm_2.41.1_Linux_x86_64.tar.gz | tar -xz nfpm
+          cat > nfpm.yaml <<EOF
+          name: frame-rust
+          arch: amd64
+          platform: linux
+          version: ${VERSION}
+          maintainer: frame-rust contributors
+          description: Hardware-accelerated live wallpaper engine for Linux
+          license: MIT OR Apache-2.0
+          depends:
+            - gtk3
+            - webkit2gtk4.1
+            - pipewire-libs
+          contents:
+            - src: target/release/frame-ui
+              dst: /usr/bin/frame-ui
+            - src: target/release/frame-tools
+              dst: /usr/bin/frame-tools
+            - src: packaging/frame-rust.desktop
+              dst: /usr/share/applications/frame-rust.desktop
+            - src: packaging/frame-rust-autostart.desktop
+              dst: /etc/xdg/autostart/frame-rust.desktop
+            - src: packaging/frame-rust.png
+              dst: /usr/share/icons/hicolor/256x256/apps/frame-rust.png
+            - src: extensions/gnome-shell/metadata.json
+              dst: /usr/share/gnome-shell/extensions/frame-rust@aliumutidiz.github.io/metadata.json
+            - src: extensions/gnome-shell/extension.js
+              dst: /usr/share/gnome-shell/extensions/frame-rust@aliumutidiz.github.io/extension.js
+          EOF
+          ./nfpm package --packager rpm --target "dist/frame-rust-${VERSION}.x86_64.rpm"
+      - name: Upload Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/wallpaper-rust_*_amd64.deb
+            dist/frame-rust-*-x86_64.AppImage
+            dist/frame-rust-*.x86_64.rpm
+            dist/frame-rust-*-linux-x86_64.tar.gz
+
+  windows-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Windows binaries
+        run: cargo build --release -p frame-ui -p frame-tools
+      - name: Stage Windows executables and portable zip
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $portable = "dist\WallpaperRust-$version-win64-portable"
+          New-Item -ItemType Directory -Force -Path "$portable\bin" | Out-Null
+          Copy-Item target\release\frame-ui.exe "dist\WallpaperRust-$version-win64.exe"
+          Copy-Item target\release\frame-tools.exe "dist\frame-tools-$version-win64.exe"
+          Copy-Item target\release\frame-ui.exe "$portable\WallpaperRust.exe"
+          Copy-Item target\release\frame-tools.exe "$portable\bin\frame-tools.exe"
+          Copy-Item LICENSE-MIT, LICENSE-APACHE, THIRD_PARTY_NOTICES.txt "$portable\"
+          Compress-Archive -Path "$portable\*" -DestinationPath "dist\WallpaperRust-$version-win64-portable.zip" -Force
+      - name: Upload Windows Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/WallpaperRust-*-win64.exe
+            dist/frame-tools-*-win64.exe
+            dist/WallpaperRust-*-win64-portable.zip

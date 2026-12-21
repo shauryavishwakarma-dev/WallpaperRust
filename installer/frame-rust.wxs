@@ -1,0 +1,133 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <Package
+    Name="Wallpaper Rust"
+    Manufacturer="Wallpaper Rust Contributors"
+    Version="$(var.Version)"
+    UpgradeCode="A8F4D6C1-3B92-4E75-9D1C-5E2A7F8B4109"
+    Scope="perUser">
+
+    <MajorUpgrade
+      AllowSameVersionUpgrades="yes"
+      DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+
+    <!-- Suppress Windows Restart Manager's redundant "Files in Use" OK dialogs; CloseApplication handles clean shutdown silently -->
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+
+    <!-- Cleanly close running frame-rust UI and wallpaper workers without nagging prompts -->
+    <util:CloseApplication
+      Id="CloseFrameRust"
+      Target="frame-rust.exe"
+      CloseMessage="yes"
+      EndSessionMessage="yes"
+      TerminateProcess="1"
+      Timeout="2"
+      PromptToContinue="no"
+      RebootPrompt="no" />
+    <util:CloseApplication
+      Id="CloseFrameTools"
+      Target="frame-tools.exe"
+      CloseMessage="yes"
+      EndSessionMessage="yes"
+      TerminateProcess="1"
+      Timeout="2"
+      PromptToContinue="no"
+      RebootPrompt="no" />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="AppIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/shauryavishwakarma-dev/EngineRust" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/shauryavishwakarma-dev/EngineRust/issues" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsDir" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="frame-rust">
+          <Directory Id="BINFOLDER" Name="bin" />
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="frame-rust" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <ComponentGroup Id="ProductFiles" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="B91C8D32-5A40-4F62-8C21-7D3F9E4A1B02">
+        <File Id="FrameRustExe" Source="$(var.StageDir)\frame-rust.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="LicenseFiles" Guid="C42E9F14-7B51-4A83-9E32-8A4B1C5D2E03">
+        <File Id="LicenseMit" Source="$(var.StageDir)\LICENSE-MIT" KeyPath="yes" />
+        <File Id="LicenseApache" Source="$(var.StageDir)\LICENSE-APACHE" />
+        <File Id="ThirdPartyNotices" Source="$(var.StageDir)\THIRD_PARTY_NOTICES.txt" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="WorkerFiles" Directory="BINFOLDER">
+      <Component Id="WorkerExecutable" Guid="D53F1A25-8C62-4B94-AF43-9B5C2D6E3F04">
+        <File Id="FrameToolsExe" Source="$(var.StageDir)\bin\frame-tools.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="LibMpvRuntime" Guid="E14A7C39-2B85-4D6E-91F2-7C8A3E5B4D09">
+        <File Id="LibMpvDll" Source="$(var.StageDir)\bin\libmpv-2.dll" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="Shortcuts">
+      <Component Id="StartMenuShortcut" Directory="ApplicationProgramsFolder" Guid="E64A2B36-9D73-4CA5-B054-AC6D3E7F4A05">
+        <Shortcut
+          Id="StartMenuAppShortcut"
+          Name="Wallpaper Rust"
+          Description="High-efficiency Windows live wallpaper engine"
+          Target="[INSTALLFOLDER]frame-rust.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="AppIcon.ico" />
+        <RemoveFolder Id="CleanStartMenuFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\frame-rust" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+
+      <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="F75B3C47-AE84-4DB6-C165-BD7E4F8A5B06">
+        <Shortcut
+          Id="DesktopAppShortcut"
+          Name="Wallpaper Rust"
+          Description="High-efficiency Windows live wallpaper engine"
+          Target="[INSTALLFOLDER]frame-rust.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="AppIcon.ico" />
+        <RegistryValue Root="HKCU" Key="Software\frame-rust" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="Wallpaper Rust" Level="1">
+      <ComponentGroupRef Id="ProductFiles" />
+      <ComponentGroupRef Id="WorkerFiles" />
+      <ComponentGroupRef Id="Shortcuts" />
+    </Feature>
+
+    <!-- Streamlined 1-screen native Windows Installer (License + Install -> Progress -> Finish) -->
+    <ui:WixUI Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="installer\license.rtf" />
+
+    <!-- Optional "Launch Wallpaper Rust" checkbox on the Finish dialog -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Wallpaper Rust" />
+    <Property Id="WixShellExecTarget" Value="[#FrameRustExe]" />
+    <CustomAction
+      Id="LaunchApplication"
+      BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+      DllEntry="WixShellExec"
+      Impersonate="yes" />
+    <UI>
+      <Publish
+        Dialog="ExitDialog"
+        Control="Finish"
+        Event="DoAction"
+        Value="LaunchApplication"
+        Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT REMOVE" />
+    </UI>
+  </Package>
+</Wix>

@@ -1,0 +1,1294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Wallpaper Rust</title>
+  <link rel="stylesheet" href="https://frameui.localhost/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Single-Row Wallpaper Engine Folder-Tab Header (Zero Duplicate Logo!) -->
+    <header class="we-header">
+      <div class="header-tab-row">
+        <nav class="folder-tabs" role="tablist" aria-label="Primary Navigation">
+          <button class="folder-tab is-active" data-view="installed" role="tab" aria-selected="true">
+            <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45">
+              <rect x="1.8" y="2.6" width="12.4" height="10.8" rx="1.4"/>
+              <circle cx="5.4" cy="6.2" r="1.15" fill="currentColor" stroke="none"/>
+              <path d="M2.2 11.6L5.8 8.2L8.6 10.6L11 8.5L13.8 11.4" stroke-linejoin="round"/>
+            </svg>
+            <span>Installed</span>
+            <span class="tab-count" id="nav-count">0</span>
+          </button>
+
+          <button class="folder-tab" data-view="discover" role="tab" aria-selected="false">
+            <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45">
+              <circle cx="8" cy="8" r="6"/>
+              <polygon points="10.7,5.3 9.1,9.1 5.3,10.7 6.9,6.9" fill="currentColor" stroke="none"/>
+            </svg>
+            <span>Discover</span>
+          </button>
+
+          <button class="folder-tab" data-view="favorites" role="tab" aria-selected="false">
+            <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45">
+              <path d="M8 2.2L9.75 5.75L13.7 6.32L10.85 9.1L11.52 13.02L8 11.17L4.48 13.02L5.15 9.1L2.3 6.32L6.25 5.75L8 2.2Z" stroke-linejoin="round"/>
+            </svg>
+            <span>Favorites</span>
+            <span class="tab-count" id="nav-fav-count">0</span>
+          </button>
+        </nav>
+
+        <div class="header-right-bar">
+          <div class="header-controls">
+            <button class="header-update-pill" id="btn-header-update" hidden title="A new Wallpaper Rust release is available — click to review and install">
+              <span class="update-pulse-dot" id="header-update-dot"></span>
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65">
+                <path d="M8 2.5V10.5M4.8 7.5L8 10.7L11.2 7.5M3 13.5H13" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <span id="header-update-label">Update</span>
+            </button>
+
+            <div class="live-pill" id="live-pill">
+              <span class="status-dot is-stopped" id="status-dot"></span>
+              <span class="live-title" id="live-title">Stopped</span>
+              <span class="live-meta" id="live-meta">Idle</span>
+            </div>
+
+            <div class="transport-group">
+              <button class="win-icon-btn" id="btn-pause" title="Pause / Resume (Space)" disabled>
+                <svg width="13" height="13" viewBox="0 0 14 14" fill="currentColor" id="icon-pause">
+                  <rect x="3" y="2.2" width="2.8" height="9.6" rx="0.8"/><rect x="8.2" y="2.2" width="2.8" height="9.6" rx="0.8"/>
+                </svg>
+              </button>
+              <button class="win-icon-btn" id="btn-mute" title="Mute / Unmute Audio">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" id="icon-mute">
+                  <path d="M2.5 6H5.3L9 3.2V12.8L5.3 10H2.5V6Z" fill="currentColor" stroke="none"/>
+                  <path d="M11.3 5.3C12.2 6.1 12.7 7 12.7 8C12.7 9 12.2 9.9 11.3 10.7" stroke-linecap="round"/>
+                </svg>
+              </button>
+              <button class="win-icon-btn" id="btn-reload" title="Reload Active Wallpaper" disabled>
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <path d="M13.5 8A5.5 5.5 0 1 1 11.9 4.1" stroke-linecap="round"/>
+                  <path d="M12.5 1.8V4.6H9.7" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </button>
+              <button class="win-icon-btn" id="btn-next-wp" title="Next Wallpaper (Ctrl+Alt+N)">
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
+                  <polygon points="2.5,3 10,8 2.5,13"/>
+                  <rect x="11.2" y="3" width="2.2" height="10" rx="0.6"/>
+                </svg>
+              </button>
+            </div>
+
+            <div class="header-sep"></div>
+
+            <div class="import-wrap">
+              <button class="util-tab" id="btn-import" aria-haspopup="menu" aria-expanded="false" title="Add local video, image, web, app, scene, or Live2D (.model3.json) wallpapers">
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55">
+                  <path d="M8 3.2V12.8M3.2 8H12.8" stroke-linecap="round"/>
+                </svg>
+                <span>Import</span>
+                <svg class="import-caret" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <path d="M3 4.5L6 7.5L9 4.5" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </button>
+              <div class="import-menu" id="import-menu" hidden role="menu">
+                <button class="import-item" id="btn-import-file" role="menuitem">
+                  <svg class="import-item-svg" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                    <path d="M3.5 2.2H9.2L12.5 5.5V13.8H3.5V2.2Z" stroke-linejoin="round"/>
+                    <path d="M9 2.4V5.7H12.3"/>
+                  </svg>
+                  <span>Import File or Archive…</span>
+                </button>
+                <button class="import-item" id="btn-import-folder" role="menuitem">
+                  <svg class="import-item-svg" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                    <path d="M2 3.8H6.3L7.8 5.3H14V12.6H2V3.8Z" stroke-linejoin="round"/>
+                  </svg>
+                  <span>Import Folder…</span>
+                </button>
+                <div class="import-menu-sep"></div>
+                <button class="import-item" id="btn-import-library-dir" role="menuitem">
+                  <svg class="import-item-svg" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                    <path d="M2 4.2H6L7.4 5.6H14V12.2H2V4.2Z" stroke-linejoin="round"/>
+                    <path d="M8 7.3V10.7M6.3 9H9.7" stroke-linecap="round"/>
+                  </svg>
+                  <span>Link Library Folder…</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <nav class="folder-tabs folder-tabs-right" role="tablist" aria-label="Workspace Navigation">
+            <button class="folder-tab" data-view="displays" role="tab" aria-selected="false">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45">
+                <rect x="1.8" y="2.6" width="12.4" height="8.4" rx="1.2"/>
+                <path d="M5.4 13.4H10.6M8 11V13.4" stroke-linecap="round"/>
+              </svg>
+              <span>Displays</span>
+            </button>
+
+            <button class="folder-tab" data-view="settings" role="tab" aria-selected="false">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/>
+                <circle cx="12" cy="12" r="3"/>
+              </svg>
+              <span>Settings</span>
+            </button>
+          </nav>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Content Surface -->
+    <div class="content-frame">
+      <!-- View 1: Installed & Favorites Library -->
+      <main class="view view-split is-active" id="view-library">
+        <section class="library-pane">
+          <div class="command-bar">
+            <div class="we-search">
+              <input type="text" id="search-input" placeholder="Search wallpapers  (/)" autocomplete="off" spellcheck="false" />
+              <button class="search-clear" id="search-clear" title="Clear" hidden>&times;</button>
+              <svg class="search-icon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+                <circle cx="7" cy="7" r="4.6"/><path d="M10.5 10.5L13.8 13.8" stroke-linecap="round"/>
+              </svg>
+            </div>
+
+            <button class="filter-toggle-btn" id="btn-lib-filters" title="Toggle Filter Results sidebar">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                <path d="M2 4H14M4 8H12M6 12H10" stroke-linecap="round"/>
+              </svg>
+              <span id="lib-filter-label">Filter Results</span>
+            </button>
+
+            <div class="toolbar-spacer"></div>
+
+            <select class="win-select" id="sort-select" aria-label="Sort wallpapers">
+              <option value="title">Name</option>
+              <option value="type">Type</option>
+              <option value="source">Source</option>
+            </select>
+
+            <div class="density-group" id="density-group" title="Thumbnail size">
+              <button class="win-seg" data-density="compact">S</button>
+              <button class="win-seg is-active" data-density="medium">M</button>
+              <button class="win-seg" data-density="large">L</button>
+            </div>
+
+            <button class="win-icon-btn" id="btn-refresh" title="Rescan Steam Workshop &amp; library folders">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                <path d="M13.5 8A5.5 5.5 0 1 1 11.9 4.1" stroke-linecap="round"/>
+                <path d="M12.5 1.8V4.6H9.7" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+          </div>
+
+          <div class="pane-body-row">
+            <!-- Collapsible Wallpaper Engine "Filter Results" Sidebar (Installed) -->
+            <aside class="filter-drawer" id="lib-filter-drawer" hidden>
+              <button class="win-btn-accent filter-reset-btn" id="lib-filter-reset">Reset Filters</button>
+
+              <fieldset class="filter-box">
+                <legend>Show only:</legend>
+                <label class="we-check"><input type="checkbox" id="lib-f-audio" /><span>Audio Responsive</span></label>
+                <label class="we-check"><input type="checkbox" id="lib-f-media" /><span>Media Integration</span></label>
+                <label class="we-check"><input type="checkbox" id="lib-f-custom" /><span>Customizable</span></label>
+                <label class="we-check"><input type="checkbox" id="lib-f-hide-anime" /><span>Hide Anime</span></label>
+              </fieldset>
+
+              <details class="filter-sec" open>
+                <summary>Type</summary>
+                <div class="filter-opts" id="lib-f-types"></div>
+              </details>
+
+              <details class="filter-sec">
+                <summary>Age Rating</summary>
+                <div class="filter-opts" id="lib-f-ratings"></div>
+              </details>
+
+              <details class="filter-sec" open>
+                <summary>Genre / Tags</summary>
+                <div class="filter-links">
+                  <button class="link-btn" id="lib-tags-all">All</button>
+                  <button class="link-btn" id="lib-tags-none">None</button>
+                </div>
+                <div class="filter-opts" id="lib-f-tags"></div>
+              </details>
+            </aside>
+
+            <div class="grid-scroll" id="grid-scroll">
+              <div class="wallpaper-grid is-medium" id="wallpaper-grid"></div>
+              <div class="empty-state" id="empty-state" hidden>
+                <div class="empty-title" id="empty-title">No wallpapers found</div>
+                <div class="empty-sub" id="empty-sub">Adjust your filters or click Import to add local wallpapers.</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Right Inspector (Installed / Favorites) -->
+        <aside class="inspector" id="inspector">
+          <div class="inspector-empty" id="inspector-empty">
+            <div class="inspector-empty-title">Select a wallpaper</div>
+            <p>Click any tile to inspect properties, or double-click to apply immediately.</p>
+          </div>
+
+          <div class="inspector-body" id="inspector-body" hidden>
+            <div class="insp-preview-wrap">
+              <img id="insp-preview" class="insp-preview" alt="" />
+              <div class="insp-preview-fallback" id="insp-preview-fallback" hidden>NO PREVIEW</div>
+              <button class="insp-fav-btn" id="btn-insp-fav" title="Toggle Favorite">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+                  <path d="M8 2.2L9.75 5.75L13.7 6.32L10.85 9.1L11.52 13.02L8 11.17L4.48 13.02L5.15 9.1L2.3 6.32L6.25 5.75L8 2.2Z" stroke-linejoin="round"/>
+                </svg>
+              </button>
+            </div>
+
+            <div class="insp-header">
+              <h2 class="insp-title" id="insp-title">Wallpaper</h2>
+              <div class="insp-meta-row">
+                <span class="meta-chip" id="insp-type">Scene</span>
+                <span class="meta-chip" id="insp-source">Workshop</span>
+                <span class="meta-mono" id="insp-id">0000000000</span>
+                <span class="meta-chip is-accent" id="insp-audio-badge" hidden>Audio</span>
+                <span class="meta-chip is-green" id="insp-media-badge" hidden>Media</span>
+              </div>
+            </div>
+
+            <div class="insp-card">
+              <div class="monitor-row">
+                <label for="insp-monitor">Display</label>
+                <select id="insp-monitor" class="win-select"></select>
+              </div>
+              <div class="action-buttons">
+                <button class="win-btn-accent" id="btn-apply">Apply Wallpaper</button>
+                <button class="win-btn" id="btn-stop" title="Stop active wallpaper">Stop</button>
+                <button class="win-icon-btn" id="btn-open-folder" title="Open in File Explorer">
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35">
+                    <path d="M2 4.2H6.4L7.9 5.7H14V12.5H2V4.2Z" stroke-linejoin="round"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="we-assets-warn" id="wp-we-assets-warn" hidden>
+              <div class="we-assets-warn-text">
+                <strong>Wallpaper Engine assets not found.</strong> Stock Scene effects and particle textures will use simplified fallbacks.
+              </div>
+              <button class="win-btn btn-sm" id="btn-locate-we-assets">Locate in Settings</button>
+            </div>
+
+            <div class="props-section">
+              <div class="props-header">
+                <span class="section-heading">Properties</span>
+                <span class="props-count" id="props-count"></span>
+              </div>
+
+              <div class="wp-audio-card" id="wp-audio-card" hidden>
+                <div class="prop-row">
+                  <div class="prop-label-col">
+                    <div class="prop-label">Wallpaper Audio</div>
+                    <div class="prop-sub" id="wp-audio-sub">Enable music &amp; sound effects</div>
+                  </div>
+                  <label class="win-toggle">
+                    <input type="checkbox" id="wp-audio-enabled" checked />
+                    <span class="win-toggle-track"></span>
+                  </label>
+                </div>
+                <div class="prop-row is-stacked" id="wp-audio-vol-row">
+                  <div class="prop-label">Volume</div>
+                  <div class="prop-slider-wrap">
+                    <input type="range" class="win-slider" id="wp-audio-vol" min="0" max="100" step="1" value="100" />
+                    <span class="mono-val" id="wp-audio-vol-val">100%</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="wp-display-card" id="wp-display-card" hidden>
+                <div class="prop-row">
+                  <div class="prop-label">Alignment</div>
+                  <select id="wp-alignment" class="win-select win-select-sm">
+                    <option value="cover">Cover (Fill)</option>
+                    <option value="contain">Contain (Fit)</option>
+                    <option value="stretch">Stretch</option>
+                    <option value="center">Center (1:1)</option>
+                  </select>
+                </div>
+                <div class="prop-row is-stacked" id="wp-speed-row">
+                  <div class="prop-label">Playback Speed</div>
+                  <div class="prop-slider-wrap">
+                    <input type="range" class="win-slider" id="wp-speed" min="0.25" max="2" step="0.05" value="1" />
+                    <span class="mono-val" id="wp-speed-val">1.00×</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="wp-playlist-card" id="wp-playlist-card" hidden>
+                <div class="prop-row">
+                  <div class="prop-label">Playlist</div>
+                  <div class="wp-playlist-inline">
+                    <select id="wp-playlist-select" class="win-select win-select-sm"></select>
+                    <button class="win-btn btn-sm" id="btn-wp-playlist-toggle">Add</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="props-list" id="props-list"></div>
+              <div class="props-footer" id="props-footer" hidden>
+                <button class="win-btn-accent btn-sm" id="btn-save-props">Apply Changes</button>
+                <button class="win-btn btn-sm" id="btn-reset-props">Reset</button>
+              </div>
+            </div>
+          </div>
+        </aside>
+      </main>
+
+      <!-- View 2: Multi-Source Discover (Steam Workshop + Keyless Free Sources) -->
+      <main class="view view-split" id="view-discover">
+        <section class="library-pane">
+          <div class="command-bar discover-command-bar">
+            <div class="win-pivot" id="discover-source-pivot">
+              <button class="win-seg is-active" data-discover-src="workshop" title="Browse Wallpaper Engine Steam Workshop (requires Wallpaper Engine on Steam)">Steam Workshop</button>
+              <button class="win-seg" data-discover-src="wallhaven" title="Browse free static wallpapers on Wallhaven">Wallhaven</button>
+              <button class="win-seg" data-discover-src="moewalls" title="Browse free live animated wallpapers on MoeWalls">MoeWalls</button>
+              <button class="win-seg" data-discover-src="motionbgs" title="Browse free 4K &amp; HD animated wallpapers on MotionBGs">MotionBGs</button>
+              <button class="win-seg" data-discover-src="nasa" title="Browse space and Earth video loops from NASA">NASA Live</button>
+              <button class="win-seg" data-discover-src="wikimedia" title="Browse public domain video loops from Wikimedia Commons">Wikimedia</button>
+              <button class="win-seg" data-discover-src="free" title="Built-in free wallpapers">Free Catalog</button>
+            </div>
+
+            <div class="we-search" id="ws-search-wrap">
+              <input type="text" id="ws-search-input" placeholder="Search Steam Workshop…" autocomplete="off" spellcheck="false" />
+              <button class="search-clear" id="ws-search-clear" title="Clear" hidden>&times;</button>
+              <svg class="search-icon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+                <circle cx="7" cy="7" r="4.6"/><path d="M10.5 10.5L13.8 13.8" stroke-linecap="round"/>
+              </svg>
+            </div>
+
+            <button class="win-btn-accent" id="ws-btn-search">Search</button>
+
+            <button class="filter-toggle-btn is-open" id="btn-ws-filters" title="Toggle Workshop Filter Results sidebar">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                <path d="M2 4H14M4 8H12M6 12H10" stroke-linecap="round"/>
+              </svg>
+              <span id="ws-filter-label">Filter Results</span>
+            </button>
+
+            <button class="win-icon-btn" id="btn-ws-guide-help" title="How Steam Workshop works in Wallpaper Rust">?</button>
+
+            <div class="toolbar-spacer"></div>
+
+            <span class="discover-free-note" id="discover-free-note" hidden>Built-in free wallpapers</span>
+
+            <select class="win-select" id="ext-sort" aria-label="Wallhaven Sort" hidden>
+              <option value="toplist">Top List</option>
+              <option value="views">Most Views</option>
+              <option value="favorites">Most Favorited</option>
+              <option value="date_added">Latest</option>
+              <option value="random">Random</option>
+            </select>
+
+            <select class="win-select" id="ext-res" aria-label="Minimum Resolution" hidden>
+              <option value="">Any Resolution</option>
+              <option value="1920x1080">1080p+</option>
+              <option value="2560x1440">1440p+</option>
+              <option value="3840x2160">4K+</option>
+            </select>
+
+            <label class="we-check inline-check" id="ext-hide-anime-wrap" hidden>
+              <input type="checkbox" id="ext-hide-anime" />
+              <span>Hide Anime</span>
+            </label>
+
+            <select class="win-select" id="ws-sort" aria-label="Workshop Sort">
+              <option value="trend">Trending (7 Days)</option>
+              <option value="toprated">Top Rated</option>
+              <option value="totaluniquesubscribers">Most Subscribed</option>
+              <option value="mostrecent">Most Recent</option>
+            </select>
+
+            <div class="pager" id="ws-pager">
+              <button class="win-btn btn-sm" id="ws-prev" disabled>Prev</button>
+              <span class="pager-label" id="ws-page-label">Page 1</span>
+              <button class="win-btn btn-sm" id="ws-next" disabled>Next</button>
+            </div>
+          </div>
+
+          <div class="ext-cat-bar" id="ext-cat-bar" hidden></div>
+
+          <div class="ws-guide-banner" id="ws-guide-banner" hidden>
+            <div class="ws-guide-icon" aria-hidden="true">i</div>
+            <div class="ws-guide-content">
+              <div class="ws-guide-title">How Steam Workshop works in Wallpaper Rust</div>
+              <p class="ws-guide-text" id="ws-guide-text"></p>
+              <div class="ws-guide-actions">
+                <button class="win-btn btn-sm" data-jump-src="wallhaven">Wallhaven (4K)</button>
+                <button class="win-btn btn-sm" data-jump-src="moewalls">MoeWalls (Live)</button>
+                <button class="win-btn btn-sm" data-jump-src="motionbgs">MotionBGs (4K)</button>
+                <button class="win-btn btn-sm" data-jump-src="nasa">NASA Live Loops</button>
+                <button class="win-btn btn-sm" data-jump-src="wikimedia">Wikimedia Loops</button>
+                <button class="win-btn btn-sm" data-jump-src="free">Free Catalog</button>
+              </div>
+            </div>
+            <button class="win-btn btn-sm ws-guide-dismiss" id="btn-ws-guide-dismiss">Got it</button>
+          </div>
+
+          <div class="pane-body-row">
+            <!-- Wallpaper Engine-Style Collapsible Steam Workshop Filter Sidebar -->
+            <aside class="filter-drawer" id="ws-filter-drawer" hidden>
+              <button class="win-btn-accent filter-reset-btn" id="ws-filter-reset">Reset Filters</button>
+
+              <fieldset class="filter-box">
+                <legend>Show only:</legend>
+                <label class="we-check"><input type="checkbox" id="ws-f-approved" /><span>Approved</span></label>
+                <label class="we-check"><input type="checkbox" id="ws-f-audio" /><span>Audio Responsive</span></label>
+                <label class="we-check"><input type="checkbox" id="ws-f-custom" /><span>Customizable</span></label>
+                <label class="we-check"><input type="checkbox" id="ws-f-hide-anime" /><span>Hide Anime</span></label>
+              </fieldset>
+
+              <details class="filter-sec" open>
+                <summary>Type</summary>
+                <div class="filter-opts" id="ws-f-types"></div>
+              </details>
+
+              <details class="filter-sec">
+                <summary>Age Rating</summary>
+                <div class="filter-opts" id="ws-f-ratings"></div>
+              </details>
+
+              <details class="filter-sec">
+                <summary>Resolution</summary>
+                <div class="filter-opts" id="ws-f-resolutions"></div>
+              </details>
+
+              <details class="filter-sec" open>
+                <summary>Genre</summary>
+                <div class="filter-links">
+                  <button class="link-btn" id="ws-tags-clear">Clear Genres</button>
+                </div>
+                <div class="filter-opts" id="ws-f-genres"></div>
+              </details>
+            </aside>
+
+            <div class="grid-scroll" id="ws-grid-scroll">
+              <div class="ws-loading" id="ws-loading" hidden>Loading Steam Workshop catalog…</div>
+              <div class="wallpaper-grid is-medium" id="ws-grid"></div>
+              <div class="empty-state" id="ws-empty" hidden>
+                <div class="empty-title" id="ws-empty-title">No Workshop results</div>
+                <div class="empty-sub" id="ws-empty-sub">Try a different keyword or reset filters.</div>
+                <button class="win-btn btn-sm" id="ws-btn-retry" hidden>Retry</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Right Workshop Item Inspector -->
+        <aside class="inspector" id="ws-inspector">
+          <div class="inspector-empty" id="ws-insp-empty">
+            <div class="inspector-empty-title">Steam Workshop</div>
+            <p>Select any wallpaper to inspect details and subscribe via your Steam client.</p>
+          </div>
+
+          <div class="inspector-body" id="ws-insp-body" hidden>
+            <div class="insp-preview-wrap">
+              <img id="ws-insp-preview" class="insp-preview" alt="" />
+            </div>
+
+            <div class="insp-header">
+              <h2 class="insp-title" id="ws-insp-title">Title</h2>
+              <div class="insp-meta-row">
+                <span class="meta-chip" id="ws-insp-type">Scene</span>
+                <span class="meta-chip" id="ws-insp-res" hidden>4K</span>
+                <span class="meta-chip" id="ws-insp-size">0 MB</span>
+                <span class="meta-chip" id="ws-insp-subs">0 subs</span>
+              </div>
+            </div>
+
+            <div class="insp-card">
+              <div class="action-buttons">
+                <button class="win-btn-accent" id="ws-btn-subscribe">Subscribe in Steam</button>
+                <button class="win-btn" id="ws-btn-browser" title="Open Workshop item page in your web browser">Browser</button>
+                <button class="win-btn" id="ws-btn-steam-downloads" title="Open Steam Downloads queue if Steam paused Workshop downloads">Downloads</button>
+              </div>
+              <div class="ws-dl-progress" id="ws-dl-progress" hidden>
+                <div class="ws-dl-top">
+                  <span class="ws-dl-stage-wrap">
+                    <span class="ws-dl-spinner" aria-hidden="true"></span>
+                    <span class="ws-dl-stage" id="ws-dl-stage">Connecting…</span>
+                  </span>
+                  <span class="ws-dl-pct" id="ws-dl-pct">0%</span>
+                </div>
+                <div class="ws-dl-track">
+                  <div class="ws-dl-fill" id="ws-dl-fill"></div>
+                </div>
+                <div class="ws-dl-meta" id="ws-dl-bytes">Preparing download…</div>
+              </div>
+              <p class="ws-hint" id="ws-insp-hint">
+                Downloads directly to your library.
+              </p>
+            </div>
+
+            <div class="ws-desc" id="ws-insp-desc"></div>
+            <div class="ws-tags" id="ws-insp-tags"></div>
+            <div class="meta-mono" id="ws-insp-id"></div>
+          </div>
+        </aside>
+      </main>
+
+      <!-- View 3: Displays Topology -->
+      <main class="view view-scroll" id="view-displays">
+        <div class="page-container">
+          <div class="page-head-row">
+            <div>
+              <h1 class="page-title">Displays</h1>
+              <p class="page-subtitle">Choose a layout mode or select a monitor to assign a wallpaper</p>
+            </div>
+            <div class="header-actions">
+              <select class="win-select" id="displays-default-monitor" aria-label="Default display" title="Default target display"></select>
+              <div class="win-pivot" id="display-mode-pivot" title="Multi-monitor layout">
+                <button class="win-seg is-active" data-display-mode="per_monitor">Per Display</button>
+                <button class="win-seg" data-display-mode="clone">Clone</button>
+                <button class="win-seg" data-display-mode="span">Span All</button>
+              </div>
+              <button class="win-btn" id="btn-refresh-displays">Refresh</button>
+            </div>
+          </div>
+
+          <section class="win-card">
+            <div class="monitor-canvas" id="monitor-canvas"></div>
+          </section>
+
+          <div class="displays-list" id="displays-list"></div>
+        </div>
+      </main>
+
+      <!-- View 4: Windows 11 Settings -->
+      <main class="view view-scroll" id="view-settings">
+        <div class="page-container settings-narrow">
+          <div class="page-head-row">
+            <div>
+              <h1 class="page-title">Settings</h1>
+              <p class="page-subtitle">Config file: <code id="settings-config-path"></code></p>
+            </div>
+            <div class="header-actions">
+              <button class="win-btn" id="btn-run-wizard">Run Setup Wizard</button>
+              <button class="win-btn" id="btn-open-config-dir">Open Config Folder</button>
+              <button class="win-btn-accent" id="btn-save-settings">Save &amp; Apply</button>
+            </div>
+          </div>
+
+          <nav class="settings-subnav" id="settings-subnav" role="tablist" aria-label="Settings Categories">
+            <button class="settings-subtab is-active" data-settings-tab="quality" role="tab" aria-selected="true">Quality &amp; Performance</button>
+            <button class="settings-subtab" data-settings-tab="playback" role="tab" aria-selected="false">Playback &amp; Rules</button>
+            <button class="settings-subtab" data-settings-tab="playlists" role="tab" aria-selected="false">Playlists &amp; Hotkeys</button>
+            <button class="settings-subtab" data-settings-tab="system" role="tab" aria-selected="false">Library &amp; System</button>
+          </nav>
+
+          <section class="settings-pane" data-settings-pane="quality">
+          <div class="settings-group-label">Graphics</div>
+          <div class="settings-stack">
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <path d="M3 12.5L6.5 9L9.5 11.5L15 5.5" stroke-linecap="round" stroke-linejoin="round"/>
+                  <path d="M11.8 5.5H15V8.7" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Quality preset</div>
+                </div>
+              </div>
+              <div class="win-pivot" id="quality-presets">
+                <button class="win-seg" data-preset="low">Low</button>
+                <button class="win-seg" data-preset="medium">Medium</button>
+                <button class="win-seg" data-preset="high">High</button>
+                <button class="win-seg" data-preset="ultra">Ultra</button>
+                <button class="win-seg" data-preset="custom" disabled>Custom</button>
+              </div>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <path d="M3 13A6.5 6.5 0 1 1 15 13" stroke-linecap="round"/><path d="M9 9.5L12.5 6" stroke-linecap="round"/><circle cx="9" cy="9.5" r="1.2" fill="currentColor"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Target framerate</div>
+                  <div class="setting-desc">Lower values reduce GPU usage</div>
+                </div>
+              </div>
+              <div class="fps-control">
+                <div class="win-pivot" id="fps-presets">
+                  <button class="win-seg" data-fps="15">15</button>
+                  <button class="win-seg" data-fps="24">24</button>
+                  <button class="win-seg" data-fps="30">30</button>
+                  <button class="win-seg" data-fps="60">60</button>
+                  <button class="win-seg" data-fps="120">120</button>
+                </div>
+                <input type="number" id="set-fps" class="win-input num-input" min="1" max="240" value="30" />
+              </div>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <rect x="2.5" y="3.5" width="13" height="11" rx="1.5"/><path d="M6.5 3.5V14.5M11.5 3.5V14.5" stroke-opacity="0.5"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Render resolution</div>
+                </div>
+              </div>
+              <div class="win-pivot" id="set-render-scale">
+                <button class="win-seg" data-scale="50">50%</button>
+                <button class="win-seg" data-scale="75">75%</button>
+                <button class="win-seg" data-scale="100">100%</button>
+              </div>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <circle cx="5.5" cy="6" r="1.3" fill="currentColor" stroke="none"/><circle cx="12" cy="5.5" r="1.1" fill="currentColor" stroke="none"/>
+                  <circle cx="9.2" cy="9.5" r="1.5" fill="currentColor" stroke="none"/><circle cx="6" cy="13" r="1" fill="currentColor" stroke="none"/>
+                  <circle cx="13" cy="12.2" r="1.2" fill="currentColor" stroke="none"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Particle density</div>
+                </div>
+              </div>
+              <div class="win-pivot" id="set-particle-density">
+                <button class="win-seg" data-density="50">50%</button>
+                <button class="win-seg" data-density="75">75%</button>
+                <button class="win-seg" data-density="100">100%</button>
+              </div>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <circle cx="9" cy="9" r="3.2"/><path d="M9 2.5V4.2M9 13.8V15.5M2.5 9H4.2M13.8 9H15.5M4.4 4.4L5.6 5.6M12.4 12.4L13.6 13.6M13.6 4.4L12.4 5.6M5.6 12.4L4.4 13.6" stroke-linecap="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Bloom</div>
+                </div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="set-bloom" checked /><span class="win-toggle-track"></span></label>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <polygon points="9,3 15,14 3,14" stroke-linejoin="round"/><path d="M9 3V14" stroke-opacity="0.55"/>
+                </svg>
+                <div>
+                  <div class="setting-title">3D shadow quality</div>
+                </div>
+              </div>
+              <select id="set-shadow-quality" class="win-select">
+                <option value="off">Off</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+              </select>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <path d="M3 9H15M5 6H13M6 12H12" stroke-linecap="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">3D reflections</div>
+                </div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="set-reflections" checked /><span class="win-toggle-track"></span></label>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <rect x="3" y="3" width="12" height="12" rx="2"/><rect x="6" y="6" width="6" height="6" rx="1" fill="currentColor" fill-opacity="0.22"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Ambient occlusion (SSAO)</div>
+                </div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="set-ssao" checked /><span class="win-toggle-track"></span></label>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <rect x="2.5" y="4" width="13" height="10" rx="1.5"/><path d="M6 7.5H12M6 10.5H10" stroke-linecap="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Graphics adapter</div>
+                  <div class="setting-desc">Prefer integrated GPU to save battery on laptops</div>
+                </div>
+              </div>
+              <select id="set-gpu" class="win-select">
+                <option value="low">Integrated GPU (Recommended)</option>
+                <option value="high">Dedicated GPU</option>
+              </select>
+            </div>
+          </div>
+          </section>
+
+          <section class="settings-pane" data-settings-pane="playback" hidden>
+          <div class="settings-group-label">Display</div>
+          <div class="settings-stack">
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <rect x="2.2" y="3.2" width="13.6" height="9.2" rx="1.4"/><path d="M6.5 15H11.5M9 12.4V15" stroke-linecap="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Default display</div>
+                  <div class="setting-desc">Target monitor when applying wallpapers</div>
+                </div>
+              </div>
+              <select id="set-default-monitor" class="win-select"></select>
+            </div>
+          </div>
+
+          <div class="settings-group-label">Pause &amp; Power</div>
+          <div class="settings-stack">
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <path d="M3 6.5V3H6.5M11.5 3H15V6.5M15 11.5V15H11.5M6.5 15H3V11.5" stroke-linecap="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Pause on fullscreen application</div>
+                  <div class="setting-desc">Per display</div>
+                </div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="set-pause-fs" /><span class="win-toggle-track"></span></label>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <rect x="3" y="3.5" width="12" height="11" rx="1.5"/><path d="M3 6.5H15"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Pause on maximized window</div>
+                </div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="set-pause-max" /><span class="win-toggle-track"></span></label>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <rect x="2.5" y="5.5" width="11.5" height="7" rx="1.3"/><path d="M15.5 7.8V10.2" stroke-linecap="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Pause on Battery Saver</div>
+                </div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="set-pause-bat" /><span class="win-toggle-track"></span></label>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <rect x="2.5" y="5.5" width="11.5" height="7" rx="1.3"/><path d="M15.5 7.8V10.2M6.2 7.5V10.5M9.5 7.5V10.5" stroke-linecap="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Pause on battery power</div>
+                </div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="set-pause-battery" /><span class="win-toggle-track"></span></label>
+            </div>
+          </div>
+
+          <div class="settings-group-label">Audio</div>
+          <div class="settings-stack">
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <path d="M3 7H6L10 3.8V14.2L6 11H3V7Z" stroke-linejoin="round"/><path d="M12.5 6.2C13.6 7 14.2 8 14.2 9C14.2 10 13.6 11 12.5 11.8" stroke-linecap="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Master volume</div>
+                </div>
+              </div>
+              <div class="range-inline">
+                <input type="range" class="win-slider" id="set-volume" min="0" max="100" step="1" value="100" />
+                <span class="mono-val" id="set-volume-val">100%</span>
+              </div>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <path d="M3 7H6L10 3.8V14.2L6 11H3V7Z" stroke-linejoin="round"/><path d="M12.5 7L15.5 11M15.5 7L12.5 11" stroke-linecap="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Mute all wallpaper audio</div>
+                </div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="set-muted" /><span class="win-toggle-track"></span></label>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <path d="M3 7H6L9.5 4V14L6 11H3V7Z" stroke-linejoin="round"/><path d="M12.5 5.5A4.8 4.8 0 0 1 12.5 12.5" stroke-linecap="round"/><circle cx="15" cy="9" r="1.2" fill="currentColor" stroke="none"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Mute when another app plays audio</div>
+                </div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="set-mute-other-audio" /><span class="win-toggle-track"></span></label>
+            </div>
+          </div>
+
+          <div class="settings-group-label">Per-Application Rules</div>
+          <div class="settings-stack">
+            <div class="win-setting-card is-column">
+              <div class="setting-row-top">
+                <div>
+                  <div class="setting-title">Application rules</div>
+                  <div class="setting-desc">Override pause or audio behavior when a specific app is focused</div>
+                </div>
+              </div>
+              <div class="rule-add-row">
+                <input type="text" id="app-rule-exe" class="win-input" placeholder="e.g. chrome.exe, obs64.exe, vlc.exe" spellcheck="false" />
+                <select id="app-rule-action" class="win-select">
+                  <option value="pause">Pause</option>
+                  <option value="keep_running">Keep Running</option>
+                  <option value="mute">Mute Audio</option>
+                </select>
+                <button class="win-btn-accent" id="btn-add-app-rule">Add Rule</button>
+              </div>
+              <div class="quick-chips" id="app-rule-chips">
+                <span class="quick-chips-label">Quick add:</span>
+                <button type="button" class="quick-chip" data-quick-exe="chrome.exe" data-quick-action="keep_running">chrome.exe · Keep Running</button>
+                <button type="button" class="quick-chip" data-quick-exe="obs64.exe" data-quick-action="pause">obs64.exe · Pause</button>
+                <button type="button" class="quick-chip" data-quick-exe="vlc.exe" data-quick-action="mute">vlc.exe · Mute</button>
+                <button type="button" class="quick-chip" data-quick-exe="Discord.exe" data-quick-action="keep_running">Discord.exe · Keep Running</button>
+              </div>
+              <ul class="dir-list" id="app-rules-list"></ul>
+            </div>
+          </div>
+          </section>
+
+          <section class="settings-pane" data-settings-pane="playlists" hidden>
+          <div class="settings-group-label">Custom Playlists</div>
+          <div class="settings-stack">
+            <div class="win-setting-card is-column">
+              <div class="setting-row-top">
+                <div>
+                  <div class="setting-title">Playlists</div>
+                  <div class="setting-desc">Add wallpapers from the inspector or right-click menu</div>
+                </div>
+                <button class="win-btn" id="btn-next-wallpaper-now">Next Wallpaper Now</button>
+              </div>
+              <div class="rule-add-row">
+                <input type="text" id="playlist-new-name" class="win-input" placeholder="New playlist name (e.g. Night Chill, 4K Nature)…" spellcheck="false" />
+                <button class="win-btn-accent" id="btn-create-playlist">Create Playlist</button>
+              </div>
+              <div class="playlist-active-row">
+                <label for="set-active-playlist" class="setting-desc">Active rotation source:</label>
+                <select id="set-active-playlist" class="win-select"></select>
+              </div>
+              <ul class="dir-list" id="playlists-list"></ul>
+            </div>
+          </div>
+
+          <div class="settings-group-label">Playlist Auto-Cycle</div>
+          <div class="settings-stack">
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <circle cx="9" cy="9" r="6.2"/><path d="M9 5.5V9.2L11.8 10.8" stroke-linecap="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Rotate wallpaper automatically</div>
+                </div>
+              </div>
+              <select id="set-playlist-interval" class="win-select">
+                <option value="0">Off</option>
+                <option value="5">Every 5 minutes</option>
+                <option value="15">Every 15 minutes</option>
+                <option value="30">Every 30 minutes</option>
+                <option value="60">Every 1 hour</option>
+              </select>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <path d="M9 2.6L11 6.7L15.4 7.3L12.2 10.4L13 14.8L9 12.7L5 14.8L5.8 10.4L2.6 7.3L7 6.7L9 2.6Z" stroke-linejoin="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Favorites only when no playlist is active</div>
+                </div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="set-playlist-fav" /><span class="win-toggle-track"></span></label>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <path d="M3 5.5H6L12 12.5H15M15 5.5H12L10.2 7.6M3 12.5H6L7.8 10.4" stroke-linecap="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Shuffle order</div>
+                </div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="set-playlist-shuffle" /><span class="win-toggle-track"></span></label>
+            </div>
+          </div>
+
+          <div class="settings-group-label">Global Keyboard Shortcuts</div>
+          <div class="settings-stack">
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <rect x="2" y="4.5" width="14" height="9" rx="1.6"/><path d="M5 7.5H6.5M8.2 7.5H9.8M11.5 7.5H13M6 10.5H12" stroke-linecap="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Enable global shortcuts</div>
+                </div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="set-global-hotkeys" checked /><span class="win-toggle-track"></span></label>
+            </div>
+
+            <div class="win-setting-card hotkey-legend-card">
+              <div class="hotkey-row"><span>Pause / Resume wallpaper</span><kbd class="kbd-badge">Ctrl + Alt + P</kbd></div>
+              <div class="hotkey-row"><span>Mute / Unmute wallpaper audio</span><kbd class="kbd-badge">Ctrl + Alt + M</kbd></div>
+              <div class="hotkey-row"><span>Next wallpaper in playlist</span><kbd class="kbd-badge">Ctrl + Alt + N</kbd></div>
+            </div>
+          </div>
+          </section>
+
+          <section class="settings-pane" data-settings-pane="system" hidden>
+          <div class="settings-group-label">Window &amp; Startup Behavior</div>
+          <div class="settings-stack">
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <rect x="2.5" y="3" width="13" height="12" rx="1.6"/><path d="M2.5 11.5H15.5"/><circle cx="12.5" cy="13.3" r="0.8" fill="currentColor"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Minimize to system tray on close</div>
+                  <div class="setting-desc">Keep your wallpaper running in the background</div>
+                </div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="set-close-tray" /><span class="win-toggle-track"></span></label>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <path d="M9 2.5V8.5M5.3 4.6A6 6 0 1 0 12.7 4.6" stroke-linecap="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Start with Windows</div>
+                  <div class="setting-desc">Start minimized to tray at sign-in</div>
+                </div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="set-start-windows" /><span class="win-toggle-track"></span></label>
+            </div>
+          </div>
+
+          <div class="settings-group-label">Library &amp; Wallpaper Engine Assets</div>
+          <div class="settings-stack">
+            <div class="win-setting-card is-column">
+              <div class="setting-row-top">
+                <div>
+                  <div class="setting-title">Wallpaper Engine assets folder</div>
+                  <div class="setting-desc">Leave blank to detect automatically from Steam</div>
+                </div>
+                <button class="win-btn" id="btn-browse-assets">Browse…</button>
+              </div>
+              <input type="text" id="set-we-assets" class="win-input" placeholder="Auto-detect from Steam library" spellcheck="false" />
+            </div>
+
+            <div class="win-setting-card is-column">
+              <div class="setting-row-top">
+                <div>
+                  <div class="setting-title">Extra library folders</div>
+                </div>
+                <button class="win-btn" id="btn-browse-dir">Add Folder…</button>
+              </div>
+              <ul class="dir-list" id="dir-list"></ul>
+            </div>
+          </div>
+
+          <div class="settings-group-label">Updates &amp; Diagnostics</div>
+          <div class="settings-stack">
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <path d="M9 3V11M6 8L9 11L12 8M3.5 14.5H14.5" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Check for updates automatically</div>
+                  <div class="setting-desc" id="update-status-desc">Wallpaper Rust</div>
+                </div>
+              </div>
+              <div class="header-actions">
+                <button class="win-btn btn-sm" id="btn-check-updates">Check Now</button>
+                <label class="win-toggle"><input type="checkbox" id="set-check-updates" checked /><span class="win-toggle-track"></span></label>
+              </div>
+            </div>
+
+            <div class="win-setting-card">
+              <div class="setting-lead">
+                <svg class="setting-ico" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <path d="M4 3H11L14 6V15H4V3Z" stroke-linejoin="round"/><path d="M6.5 9H11.5M6.5 12H10" stroke-linecap="round"/>
+                </svg>
+                <div>
+                  <div class="setting-title">Diagnostic logs</div>
+                </div>
+              </div>
+              <button class="win-btn" id="btn-open-logs">Open Logs Folder</button>
+            </div>
+          </div>
+          </section>
+        </div>
+      </main>
+
+      <!-- Subtle Native Status Strip -->
+      <footer class="statusbar">
+        <span id="footer-summary">Loading library…</span>
+        <span class="toast" id="toast" hidden></span>
+      </footer>
+    </div>
+  </div>
+
+  <!-- First-Run Setup Dialog (Native Windows 11 Style) -->
+  <div class="modal-backdrop" id="onboarding-modal" hidden role="dialog" aria-modal="true" aria-labelledby="ob-title">
+    <div class="ob-dialog">
+      <div class="ob-progress-track" aria-hidden="true">
+        <div class="ob-progress-fill" id="ob-progress-fill"></div>
+      </div>
+
+      <div class="ob-head">
+        <div class="ob-brand">
+          <img class="ob-logo" src="https://frameui.localhost/logo.png" alt="Wallpaper Rust" />
+          <div>
+            <h2 class="ob-title" id="ob-title">Initial Setup</h2>
+            <div class="ob-sub" id="ob-sub">Configure performance and startup defaults</div>
+          </div>
+        </div>
+        <div class="ob-stepper" id="ob-stepper">
+          <span class="ob-step-pill is-active" data-ob-dot="1"><span class="ob-step-num">1</span><span>Quality</span></span>
+          <span class="ob-step-pill" data-ob-dot="2"><span class="ob-step-num">2</span><span>Power</span></span>
+          <span class="ob-step-pill" data-ob-dot="3"><span class="ob-step-num">3</span><span>Library</span></span>
+        </div>
+      </div>
+
+      <div class="ob-body">
+        <!-- Step 1: Quality Preset & FPS -->
+        <section class="ob-pane" id="ob-step-1">
+          <div class="ob-section-label">Graphics preset</div>
+          <div class="ob-preset-grid" id="ob-preset-grid" role="radiogroup" aria-label="Graphics preset">
+            <button type="button" class="ob-preset-card" data-ob-preset="low">
+              <span class="ob-radio" aria-hidden="true"></span>
+              <span class="ob-preset-text">
+                <span class="ob-preset-top">
+                  <strong>Low</strong>
+                  <span class="ob-preset-fps">15 FPS</span>
+                </span>
+                <span class="ob-preset-desc">75% resolution · 50% particles · Bloom and 3D shadows off</span>
+              </span>
+            </button>
+            <button type="button" class="ob-preset-card" data-ob-preset="medium">
+              <span class="ob-radio" aria-hidden="true"></span>
+              <span class="ob-preset-text">
+                <span class="ob-preset-top">
+                  <strong>Medium</strong>
+                  <span class="ob-preset-fps">24 FPS</span>
+                </span>
+                <span class="ob-preset-desc">75% resolution · 75% particles · Bloom and medium shadows</span>
+              </span>
+            </button>
+            <button type="button" class="ob-preset-card is-selected" data-ob-preset="high">
+              <span class="ob-radio" aria-hidden="true"></span>
+              <span class="ob-preset-text">
+                <span class="ob-preset-top">
+                  <strong>High (Default)</strong>
+                  <span class="ob-preset-fps">30 FPS</span>
+                </span>
+                <span class="ob-preset-desc">Native resolution · 100% particles · Bloom, shadows, reflections &amp; SSAO</span>
+              </span>
+            </button>
+            <button type="button" class="ob-preset-card" data-ob-preset="ultra">
+              <span class="ob-radio" aria-hidden="true"></span>
+              <span class="ob-preset-text">
+                <span class="ob-preset-top">
+                  <strong>Ultra</strong>
+                  <span class="ob-preset-fps">60 FPS</span>
+                </span>
+                <span class="ob-preset-desc">Native resolution at 60 FPS · All 3D and post-processing effects enabled</span>
+              </span>
+            </button>
+          </div>
+
+          <div class="ob-fps-row">
+            <div>
+              <div class="setting-title">Frame rate limit</div>
+            </div>
+            <div class="win-pivot" id="ob-fps-pivot">
+              <button type="button" class="win-seg" data-ob-fps="15">15</button>
+              <button type="button" class="win-seg" data-ob-fps="24">24</button>
+              <button type="button" class="win-seg is-active" data-ob-fps="30">30</button>
+              <button type="button" class="win-seg" data-ob-fps="60">60</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Step 2: Smart Pause & Startup -->
+        <section class="ob-pane" id="ob-step-2" hidden>
+          <div class="ob-section-label">Pause rules &amp; startup</div>
+          <div class="settings-stack">
+            <div class="win-setting-card">
+              <div>
+                <div class="setting-title">Pause on fullscreen apps</div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="ob-pause-fs" checked /><span class="win-toggle-track"></span></label>
+            </div>
+            <div class="win-setting-card">
+              <div>
+                <div class="setting-title">Pause when a window is maximized</div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="ob-pause-max" checked /><span class="win-toggle-track"></span></label>
+            </div>
+            <div class="win-setting-card">
+              <div>
+                <div class="setting-title">Pause on Battery Saver</div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="ob-pause-bat" checked /><span class="win-toggle-track"></span></label>
+            </div>
+            <div class="win-setting-card">
+              <div>
+                <div class="setting-title">Close to system tray</div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="ob-close-tray" checked /><span class="win-toggle-track"></span></label>
+            </div>
+            <div class="win-setting-card">
+              <div>
+                <div class="setting-title">Start with Windows</div>
+              </div>
+              <label class="win-toggle"><input type="checkbox" id="ob-start-windows" /><span class="win-toggle-track"></span></label>
+            </div>
+          </div>
+        </section>
+
+        <!-- Step 3: Library & Sources Summary -->
+        <section class="ob-pane" id="ob-step-3" hidden>
+          <div class="ob-section-label">Library summary</div>
+          <div class="ob-summary-card">
+            <div class="ob-summary-row">
+              <span>Installed wallpapers</span>
+              <strong id="ob-lib-count">0 wallpapers</strong>
+            </div>
+            <div class="ob-summary-row">
+              <span>Steam Wallpaper Engine</span>
+              <strong id="ob-we-status">Checking…</strong>
+            </div>
+            <div class="ob-summary-row">
+              <span>Selected profile</span>
+              <strong id="ob-profile-summary">High · 30 FPS</strong>
+            </div>
+          </div>
+
+          <div class="ob-info-note" id="ob-sources-note">
+            You can browse <strong>Steam Workshop</strong> (if you own Wallpaper Engine on Steam), download directly from <strong>Wallhaven</strong>, <strong>NASA Live</strong>, <strong>Wikimedia</strong>, and <strong>Free Catalog</strong> in <strong>Discover</strong>, or drag local files (MP4, Web, Live2D, Scene) onto the window.
+          </div>
+        </section>
+      </div>
+
+      <div class="ob-foot">
+        <button type="button" class="link-btn" id="ob-btn-skip">Skip</button>
+        <div class="upd-foot-actions">
+          <button type="button" class="win-btn" id="ob-btn-back" hidden>Back</button>
+          <button type="button" class="win-btn" id="ob-btn-discover" hidden>Open Discover</button>
+          <button type="button" class="win-btn-accent" id="ob-btn-next">Next</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Native Windows 11 Update Modal Dialog (Version Diff, Release Notes, Live Download Progress Bar) -->
+  <div class="modal-backdrop" id="update-modal" hidden role="dialog" aria-modal="true" aria-labelledby="upd-modal-title">
+    <div class="upd-dialog">
+      <div class="upd-dialog-head">
+        <div class="upd-dialog-brand">
+          <img class="upd-dialog-logo" src="https://frameui.localhost/logo.png" alt="Wallpaper Rust" />
+          <div>
+            <h2 class="upd-dialog-title" id="upd-modal-title">Update available</h2>
+            <div class="upd-version-row">
+              <span class="upd-ver-pill" id="upd-cur-ver">v1.0.2</span>
+              <span class="upd-ver-arrow">&rarr;</span>
+              <span class="upd-ver-pill is-new" id="upd-new-ver">v1.0.3</span>
+              <span class="upd-size-pill" id="upd-size-pill" hidden>5.8 MB</span>
+            </div>
+          </div>
+        </div>
+        <button class="upd-close-btn" id="btn-upd-close" title="Close">&times;</button>
+      </div>
+
+      <div class="upd-dialog-body">
+        <div class="upd-notes-label">What&rsquo;s new in this release</div>
+        <div class="upd-notes-box" id="upd-notes-box"></div>
+
+        <div class="upd-progress-card" id="upd-progress-card" hidden>
+          <div class="upd-progress-top">
+            <span class="upd-progress-stage" id="upd-progress-stage">Connecting to GitHub…</span>
+            <span class="upd-progress-pct" id="upd-progress-pct">0%</span>
+          </div>
+          <div class="upd-progress-track">
+            <div class="upd-progress-fill" id="upd-progress-fill"></div>
+          </div>
+          <div class="upd-progress-meta">
+            <span id="upd-progress-bytes">Preparing download…</span>
+            <span id="upd-progress-hint">MSI installer</span>
+          </div>
+        </div>
+
+        <div class="upd-error-box" id="upd-error-box" hidden></div>
+      </div>
+
+      <div class="upd-dialog-foot">
+        <button class="link-btn" id="btn-update-notes">View on GitHub</button>
+        <div class="upd-foot-actions">
+          <button class="win-btn" id="btn-update-dismiss">Later</button>
+          <button class="win-btn-accent" id="btn-update-install">Download &amp; Install</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Native Windows 11 Flyout Context Menu for Wallpaper Cards -->
+  <div class="ctx-menu" id="ctx-menu" hidden role="menu">
+    <button class="ctx-item" data-action="apply" role="menuitem">Apply Wallpaper</button>
+    <button class="ctx-item" data-action="favorite" id="ctx-fav-label" role="menuitem">Add to Favorites</button>
+    <div class="ctx-playlists" id="ctx-playlists-wrap" hidden></div>
+    <button class="ctx-item" data-action="openFolder" role="menuitem">Open in File Explorer</button>
+    <button class="ctx-item" data-action="copyId" role="menuitem">Copy ID</button>
+    <div class="ctx-sep"></div>
+    <button class="ctx-item" data-action="resetProps" role="menuitem">Reset Properties</button>
+    <button class="ctx-item is-danger" data-action="removeImported" id="ctx-remove-btn" role="menuitem" hidden>Remove from Library</button>
+    <button class="ctx-item is-danger" data-action="deleteFromDisk" id="ctx-delete-btn" role="menuitem" hidden>Delete from Disk</button>
+  </div>
+
+  <!-- Native Drag & Drop Import Overlay -->
+  <div class="drop-overlay" id="drop-overlay" hidden>
+    <div class="drop-overlay-card">
+      <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+        <path d="M12 16V4M7 9L12 4L17 9" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M4 16V18.5A1.5 1.5 0 0 0 5.5 20H18.5A1.5 1.5 0 0 0 20 18.5V16" stroke-linecap="round"/>
+      </svg>
+      <div class="drop-overlay-title">Drop files or folders to import</div>
+      <div class="drop-overlay-sub">Supports MP4, MKV, WebM, GIF, PNG, JPG, HTML, EXE, and wallpaper project folders</div>
+    </div>
+  </div>
+
+  <script src="https://frameui.localhost/app.js"></script>
+</body>
+</html>

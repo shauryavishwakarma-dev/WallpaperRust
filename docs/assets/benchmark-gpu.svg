@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 310" width="880" height="310" role="img" aria-labelledby="title desc">
+  <title id="title">frame-rust GPU Utilization and Cold Load Latency</title>
+  <desc id="desc">Measured 3D GPU usage on AMD Radeon 780M iGPU (with 0% dGPU and 0% when maximized) alongside 1080p cold scene load times in milliseconds.</desc>
+  <defs>
+    <style>
+      .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1; }
+      .panel { fill: #161b22; stroke: #30363d; stroke-width: 1; }
+      .title { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 15px; font-weight: 600; }
+      .sub { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; }
+      .label { fill: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; font-weight: 500; }
+      .val { fill: #f0f6fc; font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; font-weight: 600; }
+      .val-green { fill: #3fb950; font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; font-weight: 600; }
+      .track { fill: #21262d; }
+      .bar-gpu { fill: #e07a47; }
+      .bar-gpu-low { fill: #58a6ff; }
+      .bar-load { fill: #58a6ff; }
+      .foot { fill: #8b949e; font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-size: 11px; }
+    </style>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="879" height="309" rx="10" class="bg" />
+
+  <!-- Left Panel: GPU Usage -->
+  <rect x="18" y="18" width="414" height="248" rx="8" class="panel" />
+  <text x="34" y="44" class="title">GPU Engine Load (1080p @ 30 FPS)</text>
+  <text x="34" y="61" class="sub">AMD Radeon 780M iGPU · RTX 4070 dGPU stays 0%</text>
+
+  <!-- GPU Row 1: Stray Feline 13.8% (max scale 25% -> width 270px) -->
+  <text x="34" y="92" class="label">Stray Feline (9 effects, 15 passes, puppet)</text>
+  <rect x="34" y="100" width="270" height="14" rx="4" class="track" />
+  <rect x="34" y="100" width="149" height="14" rx="4" class="bar-gpu" />
+  <text x="316" y="111" class="val">13.8% iGPU</text>
+
+  <!-- GPU Row 2: Early Morning Forest 3.8% -->
+  <text x="34" y="138" class="label">Early Morning Forest (11 particle systems)</text>
+  <rect x="34" y="146" width="270" height="14" rx="4" class="track" />
+  <rect x="34" y="146" width="41" height="14" rx="4" class="bar-gpu-low" />
+  <text x="316" y="157" class="val">3.8% iGPU</text>
+
+  <!-- GPU Row 3: Maximized / Fullscreen Active 0.0% -->
+  <text x="34" y="184" class="label">Maximized / Fullscreen App Active</text>
+  <rect x="34" y="192" width="270" height="14" rx="4" class="track" />
+  <rect x="34" y="192" width="4" height="14" rx="2" fill="#3fb950" />
+  <text x="316" y="203" class="val-green">0.0% GPU</text>
+
+  <!-- GPU Row 4: Discrete GPU (RTX 4070) 0.0% -->
+  <text x="34" y="230" class="label">Discrete GPU (RTX 4070) · All Scenes</text>
+  <rect x="34" y="238" width="270" height="14" rx="4" class="track" />
+  <rect x="34" y="238" width="4" height="14" rx="2" fill="#3fb950" />
+  <text x="316" y="249" class="val-green">0.0% dGPU</text>
+
+  <!-- Right Panel: Cold Load Latency -->
+  <rect x="448" y="18" width="414" height="248" rx="8" class="panel" />
+  <text x="464" y="44" class="title">Cold Scene Load Time (1080p)</text>
+  <text x="464" y="61" class="sub">.pkg parse + BC VRAM upload + naga WGSL compile</text>
+
+  <!-- Load Row 1: Forest 261 ms (max scale 600 ms -> width 290px => 0.4833 px/ms) -->
+  <text x="464" y="92" class="label">Early Morning Forest (11 particles)</text>
+  <rect x="464" y="100" width="290" height="14" rx="4" class="track" />
+  <rect x="464" y="100" width="126.1" height="14" rx="4" class="bar-load" />
+  <text x="764" y="111" class="val">261 ms</text>
+
+  <!-- Load Row 2: Cat on Roof 314 ms -->
+  <text x="464" y="138" class="label">Cat on Roof (4× 3D .mdl, 8 shaders)</text>
+  <rect x="464" y="146" width="290" height="14" rx="4" class="track" />
+  <rect x="464" y="146" width="151.8" height="14" rx="4" class="bar-load" />
+  <text x="764" y="157" class="val">314 ms</text>
+
+  <!-- Load Row 3: LoFi Cabin 353 ms -->
+  <text x="464" y="184" class="label">LoFi Cabin (27 effects, clock, MP3)</text>
+  <rect x="464" y="192" width="290" height="14" rx="4" class="track" />
+  <rect x="464" y="192" width="170.6" height="14" rx="4" class="bar-load" />
+  <text x="764" y="203" class="val">353 ms</text>
+
+  <!-- Load Row 4: Stray Feline 527 ms -->
+  <text x="464" y="230" class="label">Stray Feline (15 passes, 21-bone puppet)</text>
+  <rect x="464" y="238" width="290" height="14" rx="4" class="track" />
+  <rect x="464" y="238" width="254.7" height="14" rx="4" class="bar-gpu" />
+  <text x="764" y="249" class="val">527 ms</text>
+
+  <!-- Footer Summary Strip -->
+  <text x="24" y="292" class="foot">Stripped thin-LTO binaries: frame-ui.exe 1.74 MB · frame-tools.exe 13.89 MB · Stock WE GLSL translated: 441 / 458 (96.3%)</text>
+</svg>

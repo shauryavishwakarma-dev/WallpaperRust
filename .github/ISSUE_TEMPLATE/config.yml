@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Releases & Downloads
+    url: https://github.com/shauryavishwakarma-dev/EngineRust/releases
+    about: Check if a newer release already includes a fix before opening a report.
+  - name: Known Limitations
+    url: https://github.com/shauryavishwakarma-dev/EngineRust#known-limitations
+    about: Current rendering caveats and unsupported features.

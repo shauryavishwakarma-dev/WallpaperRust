@@ -1,0 +1,15 @@
+{
+  "uuid": "frame-rust@aliumutidiz.github.io",
+  "name": "frame-rust Live Wallpaper Bridge",
+  "description": "Places frame-rust wallpaper surfaces behind desktop icons and exposes monitor/fullscreen state over D-Bus on GNOME Wayland.",
+  "shell-version": [
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "50"
+  ],
+  "url": "https://github.com/shauryavishwakarma-dev/EngineRust",
+  "version": 1
+}

@@ -1,0 +1,41 @@
+# Rust / Cargo build outputs
+/target/
+/dist/
+**/*.rs.bk
+
+# IDE / OS artifacts
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local test fixtures and captured frames (NEVER commit proprietary Wallpaper Engine assets)
+/tests/fixtures/*
+!/tests/fixtures/README.md
+/tests/output/
+/third_party/mpv/*.dll
+*.dll
+*.pkg
+*.tex
+*.mdl
+*.mp4
+*.webm
+*.mkv
+
+# Local environment / overrides
+.env
+.env.local
+
+# Local Graphify knowledge graph artifacts
+/graphify-out/
+
+# Local-only engineering notes (kept locally, not published to GitHub)
+/AGENTS.md
+/DECISIONS.md
+/target_*/
+scratch/
+*.log
+/\$null
