@@ -237,10 +237,24 @@ impl MpvPlayer {
         set_opt("title", "frame-rust-wallpaper");
         set_opt("vo", "wlshm,gpu,x11");
         set_opt("hwdec", "no");
+        set_opt("load-scripts", "no");
+        set_opt("load-stats-overlay", "no");
+        set_opt("load-console", "no");
+        set_opt("load-select", "no");
+        set_opt("load-positioning", "no");
+        set_opt("load-commands", "no");
+        set_opt("load-context-menu", "no");
+        set_opt("load-auto-profiles", "no");
+        set_opt("ytdl", "no");
+        set_opt("sub", "no");
+        set_opt("osd-bar", "no");
         set_opt("zimg-threads", "1");
         set_opt("sws-scaler", "fast-bilinear");
+        set_opt("sws-fast", "yes");
         set_opt("scale", "bilinear");
         set_opt("dither", "no");
+        set_opt("framedrop", "vo");
+        set_opt("hr-seek", "no");
         set_opt("profile", "fast");
         set_opt("force-window", "yes");
         set_opt("border", "no");
@@ -253,8 +267,9 @@ impl MpvPlayer {
         set_opt("cursor-autohide", "always");
         set_opt("loop-file", "inf");
         set_opt("cache", "no");
-        set_opt("demuxer-max-bytes", "256KiB");
+        set_opt("demuxer-max-bytes", "128KiB");
         set_opt("demuxer-max-back-bytes", "0");
+        set_opt("audio-buffer", "0.04");
         set_opt("vd-lavc-threads", "1");
         set_opt("swapchain-depth", "2");
         set_opt("terminal", "no");
@@ -279,8 +294,11 @@ impl MpvPlayer {
             return Err(format!("mpv_initialize failed ({init_rc})"));
         }
 
-        let max_w = width.clamp(1280, 1920);
+        let max_w = width.clamp(960, 1280);
         let proxy_path = proxy_cache_path(media_path, max_w);
+        if !proxy_path.is_file() && video_width(media_path).is_some_and(|vw| vw > max_w) {
+            let _ = build_low_ram_proxy(media_path, &proxy_path, max_w);
+        }
         let initial_path = if proxy_path.is_file() {
             proxy_path.as_path()
         } else {
@@ -298,40 +316,25 @@ impl MpvPlayer {
                 fn_cmd(mpv_raw, argv.as_ptr());
             }
         }
+        trim_glibc_heap();
 
         let mpv = Arc::new(MpvHandlePtr(mpv_raw));
         let stop = Arc::new(AtomicBool::new(false));
-        if !proxy_path.is_file() {
-            let src = media_path.to_path_buf();
-            let dst = proxy_path;
-            let mpv_swap = Arc::clone(&mpv);
-            let stop_swap = Arc::clone(&stop);
-            std::thread::spawn(move || {
-                if video_width(&src).is_some_and(|vw| vw > max_w)
-                    && build_low_ram_proxy(&src, &dst, max_w)
-                    && !stop_swap.load(Ordering::Acquire)
-                    && let (Ok(c_load), Ok(c_path), Ok(c_rep)) = (
-                        CString::new("loadfile"),
-                        CString::new(dst.to_string_lossy().as_ref()),
-                        CString::new("replace"),
-                    )
-                {
-                    let argv = [c_load.as_ptr(), c_path.as_ptr(), c_rep.as_ptr(), null()];
-                    // SAFETY: `mpv_swap.0` stays alive until `Drop` joins/stops; `fn_cmd` is thread-safe.
-                    unsafe {
-                        fn_cmd(mpv_swap.0, argv.as_ptr());
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(500));
-                    trim_glibc_heap();
-                }
-            });
-        }
         let mpv_ev = Arc::clone(&mpv);
         let stop_ev = Arc::clone(&stop);
         let event_thread = std::thread::spawn(move || {
+            let mut trimmed_after_start = false;
+            let mut ticks = 0u32;
             while !stop_ev.load(Ordering::Acquire) {
                 // SAFETY: `mpv_ev.0` stays valid until `Drop` joins this thread.
                 let ev = unsafe { fn_wait_event(mpv_ev.0, 0.25) };
+                if !trimmed_after_start {
+                    ticks += 1;
+                    if ticks >= 6 {
+                        trimmed_after_start = true;
+                        trim_glibc_heap();
+                    }
+                }
                 if !ev.is_null() {
                     // SAFETY: Non-null `MpvEvent` pointer returned by `mpv_wait_event`.
                     let eid = unsafe { (*ev).event_id };

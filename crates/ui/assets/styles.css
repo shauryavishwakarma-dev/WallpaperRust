@@ -1,5 +1,7 @@
 /* Windows 11 Fluent Dark + Authentic Wallpaper Engine Tab Deck Tokens */
 :root {
+  color-scheme: dark;
+  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
   --mica-base: #1c1f24;
   --header-bg: #181c22;
   --layer-surface: #22262d;
@@ -439,21 +441,27 @@ html, body {
 .num-input { width: 68px; font-family: var(--font-mono); text-align: right; }
 
 .win-select {
+  appearance: none;
+  -webkit-appearance: none;
   height: 32px;
-  background: var(--control-fill);
+  background-color: #262a32;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23d0d6e2' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
   border: 1px solid var(--stroke-card);
   border-top-color: var(--stroke-top);
   border-radius: 4px;
   color: var(--text-primary);
   font-family: var(--font-ui);
   font-size: 13px;
-  padding: 0 10px;
+  padding: 0 28px 0 10px;
   outline: none;
   cursor: pointer;
 }
 
-.win-select:hover { background: var(--control-hover); }
-.win-select option { background: #262a32; color: #ffffff; }
+.win-select:hover { background-color: #303540; }
+.win-select:focus { border-color: var(--accent); }
+.win-select option, .win-select optgroup { background-color: #22262d; color: #f5f7fa; }
 
 .win-pivot, .density-group {
   display: inline-flex;
@@ -549,7 +557,7 @@ html, body {
 .view.is-active { display: flex; }
 .view-split { flex-direction: row; }
 
-.library-pane { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.library-pane { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
 
 .command-bar {
   display: flex;
@@ -696,14 +704,42 @@ html, body {
 .we-check:hover { color: var(--text-primary); }
 
 .we-check input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
   width: 14px;
   height: 14px;
   margin: 0;
-  accent-color: var(--accent);
+  border-radius: 3px;
+  border: 1px solid var(--stroke-strong);
+  background: var(--input-fill);
+  display: inline-grid;
+  place-content: center;
+  flex-shrink: 0;
   cursor: pointer;
 }
 
-.grid-scroll { flex: 1; overflow-y: auto; padding: 12px 14px 18px 14px; }
+.we-check input[type="checkbox"]:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.we-check input[type="checkbox"]:checked::after {
+  content: "";
+  width: 8px;
+  height: 5px;
+  border-left: 2px solid var(--text-on-accent);
+  border-bottom: 2px solid var(--text-on-accent);
+  transform: rotate(-45deg) translate(1px, -1px);
+}
+
+.grid-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding: 12px 14px 18px 14px;
+}
 
 .wallpaper-grid { display: grid; gap: 10px; align-content: start; }
 .wallpaper-grid.is-compact { grid-template-columns: repeat(auto-fill, minmax(158px, 1fr)); }
@@ -715,7 +751,6 @@ html, body {
   aspect-ratio: 16 / 9;
   min-width: 0;
   min-height: 0;
-  contain: layout paint style;
   background: #171a20;
   border: 1px solid var(--stroke-card);
   border-radius: 4px;
@@ -1243,6 +1278,7 @@ html, body {
   padding: 6px 14px;
   overflow-x: auto;
   scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--stroke-subtle);
 }
@@ -1725,7 +1761,7 @@ html, body {
 .wp-playlist-card[hidden] { display: none; }
 .win-select-sm {
   height: 28px;
-  padding: 0 8px;
+  padding: 0 26px 0 8px;
   font-size: 12px;
 }
 .wp-playlist-inline {

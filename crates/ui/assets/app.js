@@ -1586,7 +1586,6 @@
         mediaSlot.innerHTML = "";
         const img = document.createElement("img");
         img.className = "wp-card-img";
-        img.loading = "lazy";
         img.decoding = "async";
         img.alt = wp.title;
         img.addEventListener("error", () => {
@@ -1635,6 +1634,8 @@
 
   function renderGrid() {
     const grid = document.getElementById("wallpaper-grid");
+    const gridScroll = grid ? grid.closest(".grid-scroll") : null;
+    const savedScrollTop = gridScroll ? gridScroll.scrollTop : 0;
     const empty = document.getElementById("empty-state");
     const emptyTitle = document.getElementById("empty-title");
     const emptySub = document.getElementById("empty-sub");
@@ -1686,6 +1687,9 @@
       } else {
         grid.insertBefore(card, cursor);
       }
+    }
+    if (gridScroll && Math.abs(gridScroll.scrollTop - savedScrollTop) > 1) {
+      gridScroll.scrollTop = savedScrollTop;
     }
   }
 

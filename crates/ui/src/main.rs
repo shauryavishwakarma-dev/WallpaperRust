@@ -57,7 +57,26 @@ fn init_logging() {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn configure_linux_allocator() {
+    unsafe extern "C" {
+        fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // `M_TRIM_THRESHOLD` (-1), `M_MMAP_THRESHOLD` (-3), `M_ARENA_MAX` (-8):
+    // cap multi-thread glibc arenas to 1 and direct-mmap allocations >= 64 KiB
+    // so freed video decoder / frame buffers return to the OS immediately.
+    // SAFETY: Standard glibc `mallopt` parameters invoked before worker threads spawn.
+    unsafe {
+        mallopt(-8, 1);
+        mallopt(-3, 65_536);
+        mallopt(-1, 65_536);
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "linux")]
+    configure_linux_allocator();
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(all(target_os = "windows", not(debug_assertions)))]
     attach_parent_console_if_cli(&args);
