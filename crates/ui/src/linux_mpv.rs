@@ -267,7 +267,7 @@ impl MpvPlayer {
         set_opt("cursor-autohide", "always");
         set_opt("loop-file", "inf");
         set_opt("cache", "no");
-        set_opt("demuxer-max-bytes", "128KiB");
+        set_opt("demuxer-max-bytes", "512KiB");
         set_opt("demuxer-max-back-bytes", "0");
         set_opt("audio-buffer", "0.04");
         set_opt("vd-lavc-threads", "1");
@@ -296,9 +296,6 @@ impl MpvPlayer {
 
         let max_w = width.clamp(960, 1280);
         let proxy_path = proxy_cache_path(media_path, max_w);
-        if !proxy_path.is_file() && video_width(media_path).is_some_and(|vw| vw > max_w) {
-            let _ = build_low_ram_proxy(media_path, &proxy_path, max_w);
-        }
         let initial_path = if proxy_path.is_file() {
             proxy_path.as_path()
         } else {
@@ -320,6 +317,31 @@ impl MpvPlayer {
 
         let mpv = Arc::new(MpvHandlePtr(mpv_raw));
         let stop = Arc::new(AtomicBool::new(false));
+        if !proxy_path.is_file() {
+            let src = media_path.to_path_buf();
+            let dst = proxy_path;
+            let mpv_swap = Arc::clone(&mpv);
+            let stop_swap = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                if video_width(&src).is_some_and(|vw| vw > max_w)
+                    && build_low_ram_proxy(&src, &dst, max_w)
+                    && !stop_swap.load(Ordering::Acquire)
+                    && let (Ok(c_load), Ok(c_path), Ok(c_rep)) = (
+                        CString::new("loadfile"),
+                        CString::new(dst.to_string_lossy().as_ref()),
+                        CString::new("replace"),
+                    )
+                {
+                    let argv = [c_load.as_ptr(), c_path.as_ptr(), c_rep.as_ptr(), null()];
+                    // SAFETY: `mpv_swap.0` stays alive until `Drop` joins/stops; `fn_cmd` is thread-safe.
+                    unsafe {
+                        fn_cmd(mpv_swap.0, argv.as_ptr());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    trim_glibc_heap();
+                }
+            });
+        }
         let mpv_ev = Arc::clone(&mpv);
         let stop_ev = Arc::clone(&stop);
         let event_thread = std::thread::spawn(move || {

@@ -869,7 +869,7 @@ window.__frameSetFit=f=>{{v.style.objectFit=f;}};
     };
 
     // Ask companion GNOME Shell extension to embed behind desktop icons once Wayland maps the surface.
-    for delay_ms in [150u64, 450, 900, 1600] {
+    for delay_ms in [150u64, 450, 900, 1600, 3000] {
         gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(delay_ms), || {
             let _ = Command::new("gdbus")
                 .args([
