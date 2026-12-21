@@ -109,7 +109,7 @@ jobs:
           Copy-Item target\release\frame-tools.exe "dist\WallpaperRust-tools-$version-win64.exe"
           Copy-Item target\release\frame-ui.exe "$portable\WallpaperRust.exe"
           Copy-Item target\release\frame-tools.exe "$portable\bin\frame-tools.exe"
-          Copy-Item LICENSE-MIT, LICENSE-APACHE, THIRD_PARTY_NOTICES.txt "$portable\"
+          @("LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.txt") | ForEach-Object { if (Test-Path $_) { Copy-Item $_ "$portable\" } }
           Compress-Archive -Path "$portable\*" -DestinationPath "dist\WallpaperRust-$version-win64-portable.zip" -Force
       - name: Upload Windows Release Assets
         uses: softprops/action-gh-release@v2
