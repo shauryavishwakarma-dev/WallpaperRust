@@ -264,7 +264,8 @@ impl MpvPlayer {
         set_opt("input-default-bindings", "no");
         set_opt("input-vo-keyboard", "no");
         set_opt("input-cursor", "no");
-        set_opt("cursor-autohide", "always");
+        set_opt("input-cursor-passthrough", "yes");
+        set_opt("cursor-autohide", "no");
         set_opt("loop-file", "inf");
         set_opt("cache", "no");
         set_opt("demuxer-max-bytes", "512KiB");
